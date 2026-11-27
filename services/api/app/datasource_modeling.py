@@ -1624,7 +1624,7 @@ class ModelingService:
                 self._update(job, "profiling", "researching", 68 + int(30 * done / max(1, total)), details={**job.get("details", {}), "researched": done, "research_total": total, "model_calls": state["metrics"]["calls"] + state["metrics"].get("research_calls", 0)})
         class ResearchModel:
             async def complete_json(_, system, user):
-                if state["metrics"]["calls"] + state["metrics"].get("research_calls", 0) >= (job or {}).get('details', {}).get('model_call_limit', int(os.getenv("RELATIONSHIP_MAX_MODEL_CALLS", "2000"))):
+                if state["metrics"]["calls"] + state["metrics"].get("research_calls", 0) >= (job or {}).get('details', {}).get('model_call_limit', int(os.getenv("RELATIONSHIP_MAX_MODEL_CALLS", "20000"))):
                     raise ValueError("model_call_budget_exhausted")
                 state["metrics"]["research_calls"] = state["metrics"].get("research_calls", 0) + 1
                 if job:

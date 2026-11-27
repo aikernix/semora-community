@@ -197,7 +197,7 @@ class Discovery:
             if request_size(system, payload) > REQUEST_LIMIT:
                 raise DiscoveryIncomplete('discovery_context_oversized')
             for attempt in range(3):
-                if self.metrics['calls'] + self.metrics.get('research_calls', 0) >= int(os.getenv('RELATIONSHIP_MAX_MODEL_CALLS', '2000')):
+                if self.metrics['calls'] + self.metrics.get('research_calls', 0) >= int(os.getenv('RELATIONSHIP_MAX_MODEL_CALLS', '20000')):
                     raise DiscoveryIncomplete('model_call_budget_exhausted')
                 self.metrics['calls'] += 1
                 phase = payload['phase']

@@ -120,7 +120,7 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
         self.pending = {}
         self.evidence_pending = {}
         self.started_stages = set()
-        self.max_model_calls = int(os.getenv('RELATIONSHIP_MAX_MODEL_CALLS', '2000'))
+        self.max_model_calls = int(os.getenv('RELATIONSHIP_MAX_MODEL_CALLS', '20000'))
 
     def log_request(self,event,context,**values):
         logging.getLogger('semora.model').info(json.dumps({'event':event,**context,**values},ensure_ascii=False,default=str))
