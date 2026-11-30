@@ -42,6 +42,7 @@ from .datasources import DataSourceRecord
 from semora_contracts.database import DatabaseConnection, PRODUCTS
 from .knowledge_settings import KnowledgeConfigInput, knowledge_settings
 from .settings import settings_service
+from .relationship_capacity import model_capacity
 from .model_settings import model_settings, ModelConfigInput
 from .candidate_extraction import CandidateExtractionError, candidate_extractor
 from .database_routes import router as database_router, modeling_service
@@ -416,15 +417,19 @@ def get_settings_limits() -> dict[str, int]:
 
 
 @app.put("/api/v1/settings", response_model=SystemSettings)
-def update_settings(body: SystemSettings, request: Request) -> SystemSettings:
+async def update_settings(body: SystemSettings, request: Request) -> SystemSettings:
     principal = getattr(request.state, "principal", None)
     if principal is not None and "admin" not in principal.roles:
         raise HTTPException(403, "only admin can update system settings")
     actor = principal.username if principal is not None else "demo.admin"
     try:
-        return settings_service.update(body, actor)
+        from starlette.concurrency import run_in_threadpool
+
+        settings = await run_in_threadpool(settings_service.update, body, actor)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    model_capacity().settings_changed()
+    return settings
 
 
 @app.get("/api/v1/runs/{run_id}", response_model=QueryRun)

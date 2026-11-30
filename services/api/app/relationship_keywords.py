@@ -8,6 +8,8 @@ import os
 import time
 import traceback
 
+from semora_agent.model import ModelRateLimitError
+from .relationship_capacity import model_concurrency
 from .relationship_context import complete, request_size, REQUEST_LIMIT
 from .relationship_contracts import KeywordOutput, ProposalOutput, ProposedRelation, AgentConclusion, AgentAction, OrganizationOutput, prompt_schema
 from .relationship_discovery import Discovery, DiscoveryIncomplete
@@ -16,7 +18,7 @@ from .relationship_normalization import orient_reference, expand_family_leads, u
 from .relationship_output_schema import output_format
 from .relationship_rules import REFERENCE_RULES
 from .relationship_organization import OrganizationMixin, validate_organization
-from .relationship_work import RelationshipWork, WorkBusy, keyword_set, normalize_keyword
+from .relationship_work import RelationshipWork, keyword_set, normalize_keyword
 
 VERSION = 'keyword-discovery-v17-explicit-groups'
 KEYWORD_BATCH_TABLES = 10
@@ -129,7 +131,7 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
     def fatal_error(exc):
         import psycopg
         import socket
-        return isinstance(exc,(WorkBusy,psycopg.Error)) or (
+        return isinstance(exc,psycopg.Error) or (
             isinstance(exc,OSError) and not isinstance(exc,(TimeoutError,ConnectionError,socket.gaierror,socket.herror))) or (
             isinstance(exc,ValueError) and str(exc).startswith('Unknown source dialect'))
 
@@ -152,6 +154,7 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
         record={'stage':stage,'error_type':type(exc).__name__,'reason':str(exc)[:500],
                 'table_ids':sorted(table_ids),'tables':[self.cards[t]['physical_table'] for t in sorted(table_ids)]}
         if isinstance(value,dict) and 'comparison_pairs' in value:record['comparison_pairs']=value['comparison_pairs']
+        if isinstance(value,dict) and 'keyword' in value:record['keyword']=value['keyword']
         key=digest([stage,value]);self.scope.setdefault('incomplete_units',{})[key]=record
         self.save()
         self.log_request('relationship.unit.incomplete',{'job_id':self.work.job_id,'input_hash':self.work.input_hash,
@@ -274,12 +277,13 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
                                     'error_code':'invalid_output_contract' if isinstance(exc,ValidationError) else str(exc)[:1000],
                                     'details':{'validation':[{'path':list(e['loc']),'type':e['type']} for e in exc.errors()]}
                                         if isinstance(exc,ValidationError) else getattr(exc,'details',{}),
-                                    'will_retry':attempt<attempts-1,'traceback':traceback.format_tb(exc.__traceback__)}
+                                    'will_retry':attempt<attempts-1 and not isinstance(exc, ModelRateLimitError),
+                                    'traceback':traceback.format_tb(exc.__traceback__)}
                         self.state.setdefault('response_failures',[]).append({**context,**diagnostic})
                         self.save()
                         logging.getLogger('semora.model').info(json.dumps({'event':'relationship.compact_response.invalid',
                             **context,**diagnostic},ensure_ascii=False))
-                        if attempt==attempts-1:
+                        if isinstance(exc, ModelRateLimitError) or attempt==attempts-1:
                             raise
             except BaseException as exc:
                 failure={**context,'attempt':attempt_number,'error_type':type(exc).__name__,
@@ -388,7 +392,7 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
                     self.state['stage_failed']+=1
                 self.state['stage_done']+=1; self.save()
                 if self.progress: await self.progress(stage,self.state['stage_done'],len(values))
-        outcomes=await asyncio.gather(*(worker() for _ in range(3)),return_exceptions=True)
+        outcomes=await asyncio.gather(*(worker() for _ in range(min(model_concurrency(), len(values)))),return_exceptions=True)
         for outcome in outcomes:
             if isinstance(outcome,BaseException): raise outcome
         return results
@@ -455,33 +459,67 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
     async def retrieve_all(self):
         if self.stage_result('keywords') is None:
             raise DiscoveryIncomplete('keyword_stage_not_completed')
+        self.clear_incomplete('retrieval')
         completed=self.stage_result('retrieval')
-        if completed is not None and set(map(normalize_keyword,self.work.keywords()))<=set(map(normalize_keyword,completed['counts'])):
-            return [self.retrieve(k) for k in sorted(completed['counts'],key=normalize_keyword)]
         if completed is not None:self.work.retry_completed('stage',digest('retrieval'))
-        results=[self.retrieve(k) for k in self.work.keywords()]
+        prior = list((completed or {}).get('counts', {}))
+        pending_expansion = self.scope.get('pending_expansion_keywords', [])
+        results = [result for keyword in keyword_set([*self.work.keywords(), *prior, *pending_expansion])
+                   if (result := self.retrieve_scoped(keyword)) is not None]
+        expanded = [r['keyword'] for r in results if r['keyword'] in pending_expansion and r['total'] >= 2]
+        self.commit_expansion(expanded)
+        self.scope['pending_expansion_keywords'] = [
+            keyword for keyword in pending_expansion if keyword in self.failed_retrieval_keywords()]
         missing=[r['keyword'] for r in results if r['total']==0]
         if missing:
             self.scope['zero_hit_keywords']=missing; self.save()
             self.log_request('relationship.retrieval.anomaly',{'job_id':self.work.job_id,'input_hash':self.work.input_hash,
                 'phase':'retrieval'},error_code='keyword_without_source_match',keywords=missing,
                 normalization='casefold_remove_whitespace')
-        self.scope['retrieval_complete']=True
+        self.scope['retrieval_complete']=not self.failed_retrieval_keywords()
         self.scope['retrieval_counts']={r['keyword']:r['total'] for r in results}; self.save()
-        self.finish_stage('retrieval',{'counts':self.scope['retrieval_counts']},
+        self.finish_stage('retrieval',{'counts':self.scope['retrieval_counts'], 'complete':self.scope['retrieval_complete']},
                           remove_keywords=[r['keyword'] for r in results if r['total']<=1])
         return results
 
     def groups(self):
         groups={}
         for keyword in self.work.keywords():
-            result=self.retrieve(keyword)
+            result = self.retrieve_scoped(keyword)
+            if result is None:
+                continue
             ids=tuple(sorted(x['table_id'] for x in result['items']))
             if len(ids)>=2: groups.setdefault(ids,[]).append(keyword)
         return groups
 
     def add_keywords(self, values):
-        words=[word for word in keyword_set(values) if self.retrieve(word)['total']>=2]
+        words = []
+        for word in keyword_set(values):
+            result = self.retrieve_scoped(word)
+            if result is None:
+                pending = self.scope.setdefault('pending_expansion_keywords', [])
+                if word not in pending:
+                    pending.append(word)
+                    self.save()
+            elif result['total'] >= 2:
+                words.append(word)
+        self.commit_expansion(words)
+
+    def failed_retrieval_keywords(self):
+        return {gap['keyword'] for gap in self.incomplete_units() if gap['stage'] == 'retrieval'}
+
+    def retrieve_scoped(self, keyword):
+        if keyword in self.failed_retrieval_keywords():
+            return None
+        try:
+            return self.retrieve(keyword)
+        except Exception as exc:
+            if self.fatal_error(exc):
+                raise
+            self.mark_incomplete('retrieval', {'keyword': keyword}, exc)
+            return None
+
+    def commit_expansion(self, words):
         key=digest(sorted(words))
         if words and self.work.claim('expansion',key):
             self.work.finish('expansion',key,{'keywords':words},words)
@@ -626,7 +664,7 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
                     step=context['step'],proposals=len(context['relations']),unresolved_tables=len(context['unresolved_table_ids']))
                 return list(context['relations'].values())
             except Exception as exc:
-                if self.fatal_error(exc):raise
+                if self.fatal_error(exc) or isinstance(exc, ModelRateLimitError):raise
                 self.work.retry_completed('agent_conclusion',digest([self.version,CONCLUSION_SYSTEM,payload]))
                 context['conclusion_error']=str(exc)[:500];self.save()
         raise DiscoveryIncomplete('agent_conclusion_failed')

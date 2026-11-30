@@ -61,7 +61,7 @@ def test_resuming_terminal_job_starts_new_progress_but_keeps_it_monotonic():
 def test_partial_cross_job_resume_uses_cross_runner_only():
     service,repo,_=setup_service();called=[]
     job=repo.create_job('source',kind='cross_source',peer_datasource_id='peer',domain='demo',
-                        details={'checkpoint_ref':'saved-cross'})
+                        details={'checkpoint_ref':'saved-cross', 'technical_incomplete':True})
     job['status']='completed_with_pending';repo.save_job(job)
     async def cross(value):called.append(value['id'])
     service._run_cross_source=cross
@@ -74,24 +74,43 @@ def test_partial_cross_job_resume_uses_cross_runner_only():
 
 
 def test_partial_single_source_job_keeps_effective_package_and_can_resume(monkeypatch):
+    from app.datasource_modeling import _candidate
+    from app.relationship_inputs import digest
+
     service,repo,_=setup_service()
-    original=repo.save_package('source','old',{'objects':[],'relations':[{'name':'existing'}]},'ready',0)
+    source = service.datasources.repository.get('source')
+    child = source.scan_result['tables'][0]
+    targets = [{'id': f's.{name}', 'name': name, 'columns': [{'name': 'id', 'type': 'bigint'}]}
+               for name in ('old', 'untouched', 'new')]
+    source.scan_result['tables'].extend(targets)
+    service.datasources.repository.save(source)
+    old, unaffected, new = [
+        _candidate('source', 'source', child, ['entity_ref'], target, ['id'], 'single_source', [],
+                   status='accepted', grade='manual') for target in targets]
+    repo.save_package('source','old',{'objects':[],'relations':[],
+        'relationshipRecords':[old, unaffected]},'ready',0)
     async def review(candidates,maps,job,*args,**kwargs):
+        for candidate in candidates:
+            if candidate['id'] in {old['id'], unaffected['id']}:
+                candidate['status'] = 'rejected'
+        candidates.append(dict(new))
+        pair = [digest(['source', table['id']])[:24] for table in (child, targets[0])]
         job['details'].update(technical_incomplete=True,incomplete_count=1,
-            incomplete_stages=['analyzing_large_groups'],checkpoint_ref=job['id'])
+            incomplete_stages=['comparing'],checkpoint_ref=job['id'],
+            discovery_failures=[{'stage': 'comparing', 'comparison_pairs': [pair]}])
     monkeypatch.setattr(service,'_semantic_review',review)
     async def run():
         job=service.start('source',relations_only=True,fresh=True)
         await service.tasks[job['id']]
-        assert job['status']=='completed_with_pending' and job['phase']=='incomplete'
-        assert job['details']['relationships_updated'] is False
-        assert repo.get_package('source')==original
-        resumed=[]
-        async def continuation(value,**kwargs):resumed.append(value['id'])
-        monkeypatch.setattr(service,'_run_onboarding',continuation)
-        service.resume_failed('source',job['id'])
-        await service.tasks[job['id']]
-        assert resumed==[job['id']]
+        for attempt in range(2):
+            assert job['status']=='completed_with_pending' and job['phase']=='complete_with_pending'
+            assert job['details']['relationships_updated'] is True
+            assert job['details']['preserved_relations'] == 1
+            published = repo.get_package('source')['payload']['relationshipRecords']
+            assert {item['id'] for item in published} == {old['id'], new['id']}
+            if attempt == 0:
+                job = service.resume_failed('source',job['id'])
+                await service.tasks[job['id']]
     asyncio.run(run())
 
 

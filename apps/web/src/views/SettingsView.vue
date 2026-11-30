@@ -46,7 +46,7 @@ async function saveExecution() {
       preview_rows: Math.min(settings.preview_rows, settings.max_result_rows),
     })
     execution.value = data
-    executionMessage.value = '已保存，新查询将使用这些设置。'
+    executionMessage.value = '已保存系统设置。'
   } catch (error: any) {
     const detail = error?.response?.data?.detail
     executionError.value = typeof detail === 'string' ? detail : '保存查询执行设置失败。'
@@ -112,7 +112,7 @@ onMounted(() => {
 
     <section id="query-execution" class="settings-section">
       <div class="settings-intro">
-        <h2>查询执行设置</h2>
+        <h2>执行设置</h2>
         <p class="hint">超时按单条 SQL 或单次预检计算。超过行数上限时结果会截断，超过数据量上限时查询会报错。</p>
       </div>
       <form class="form" @submit.prevent="saveExecution">
@@ -126,12 +126,22 @@ onMounted(() => {
               <span aria-hidden="true">{{ unit }}</span>
             </span>
           </label>
+          <label>
+            关联分析模型并发
+            <span class="number-field">
+              <input v-model.number="execution.relationship_model_concurrency" aria-label="关联分析模型并发"
+                     type="number" min="1" max="64" step="1" required
+                     :disabled="!hasRole('admin') || executionBusy" />
+              <span aria-hidden="true">个请求</span>
+            </span>
+            <small class="hint">关联分析各阶段共用此额度，默认 5 个请求。</small>
+          </label>
         </div>
         <t-alert v-if="executionError" theme="error" :message="executionError" />
         <t-alert v-if="executionMessage" theme="success" :message="executionMessage" />
         <div v-if="hasRole('admin')" class="model-actions">
           <t-button type="submit" theme="primary" :loading="executionBusy"
-                    :disabled="!execution">保存查询执行设置</t-button>
+                    :disabled="!execution">保存执行设置</t-button>
         </div>
       </form>
     </section>

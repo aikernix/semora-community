@@ -2,8 +2,7 @@
 from __future__ import annotations
 
 import json
-import asyncio
-import weakref
+from asyncio import sleep
 import os
 import math
 import re
@@ -11,16 +10,26 @@ import logging
 import time
 import hashlib
 from uuid import uuid4
+from email.utils import parsedate_to_datetime
+from random import uniform
 
-REQUEST_LIMIT = 64000
-_MODEL_LIMITERS = weakref.WeakKeyDictionary()
+from semora_agent.model import ModelRateLimitError
+
+from .relationship_capacity import model_capacity
+
+REQUEST_LIMIT = 128_000
 
 
-def model_limiter():
-    loop = asyncio.get_running_loop()
-    if loop not in _MODEL_LIMITERS:
-        _MODEL_LIMITERS[loop] = asyncio.Semaphore(max(1, min(3, int(os.getenv("RELATIONSHIP_MODEL_CONCURRENCY", "3")))))
-    return _MODEL_LIMITERS[loop]
+def retry_after_seconds(header):
+    if header:
+        try:
+            return float(max(0, int(header)))
+        except ValueError:
+            try:
+                return max(0, parsedate_to_datetime(header).timestamp() - time.time())
+            except (ValueError, TypeError, OverflowError, OSError):
+                pass
+    return uniform(2, 3)
 
 
 def encoded(value):
@@ -34,10 +43,14 @@ def request_size(system, payload):
                         "response_format": {"type": "json_object"}, "temperature": .3}).encode()) + 1024
 
 
+def request_fits(system, payload):
+    return request_size(system, payload) <= REQUEST_LIMIT
+
+
 async def complete(model, system, payload, *, trace_context=None):
     estimated = request_size(system, payload)
     if estimated > REQUEST_LIMIT:
-        raise ValueError("relationship_request_exceeds_64000_bytes")
+        raise ValueError(f"relationship_request_exceeds_{REQUEST_LIMIT}_bytes")
     marker = uuid4().hex[:12]
     logger = logging.getLogger("semora.model")
     metrics = {**(trace_context or {}),"event": "relationship.model.started", "request_id": marker,
@@ -50,10 +63,19 @@ async def complete(model, system, payload, *, trace_context=None):
         seconds = float(os.getenv("RELATIONSHIP_NO_DELIVERY_SECONDS", "300"))
         if seconds <= 0:
             raise ValueError("RELATIONSHIP_NO_DELIVERY_SECONDS must be positive")
-        async with model_limiter():
-            with delivery_budget(seconds, f"关联分析模型在{seconds:g}秒内未交付结果，本次任务已停止；已完成批次和检查点已保留，原生效关系不变。"):
-                with json_model_options(os.getenv("RELATIONSHIP_RESPONSE_FORMAT", "json_object"), os.getenv("RELATIONSHIP_THINKING_MODE", "inherit")):
-                    result = await model.complete_json(system, encoded(payload))
+        for attempt in range(2):
+            try:
+                async with model_capacity().slot():
+                    with delivery_budget(seconds, f"关联分析模型在{seconds:g}秒内未交付结果，本次任务已停止；已完成批次和检查点已保留，原生效关系不变。"):
+                        with json_model_options(os.getenv("RELATIONSHIP_RESPONSE_FORMAT", "json_object"), os.getenv("RELATIONSHIP_THINKING_MODE", "inherit")):
+                            result = await model.complete_json(system, encoded(payload))
+                break
+            except ModelRateLimitError as exc:
+                if attempt:
+                    raise
+                delay = retry_after_seconds(exc.retry_after)
+                logger.info(encoded({**metrics, "event": "relationship.model.rate_limit_retry", "delay_seconds": delay}))
+                await sleep(delay)
     except Exception as exc:
         logger.info(encoded({**metrics, "event": "relationship.model.failed", "error_type": type(exc).__name__}))
         raise

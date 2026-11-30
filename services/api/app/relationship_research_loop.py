@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import json
 import logging
 
-from .relationship_context import complete, relation_batches, relation_payload
+from semora_agent.model import ModelRateLimitError
+from .relationship_capacity import model_concurrency
+from .relationship_context import complete, relation_batches, relation_payload, request_fits
 
 
 async def audit_structural_acceptances(candidates, fetch, persist):
@@ -56,7 +57,7 @@ async def run(candidates, packet_for, fetch, model, persist, progress):
     todo.sort(key=lambda c: (c.get("source_datasource_id", ""), c.get("source_table_id", ""),
                              tuple(c.get("source_columns", [])), c.get("target_table_id", ""), c["id"]))
     lookup = {c["id"]: c for c in todo}
-    workers = max(1, min(3, int(os.getenv("RELATIONSHIP_MODEL_CONCURRENCY", "3"))))
+    workers = model_concurrency()
     done = 0
 
     async def batch(initial, fits):
@@ -86,6 +87,138 @@ async def run(candidates, packet_for, fetch, model, persist, progress):
                     packet.pop('other_proposals', None)
                     packet.pop('target_domain_observations', None)
                 return packet
+            item_diagnostics = {}
+            oversized = set()
+
+            async def review_round(current, has_data, tools_allowed, retry_start=0, repair_feedback=None):
+                prompt = with_data_guidance(system) if has_data else system
+                parsed_response = None
+                for retry in range(retry_start, 3):
+                    # Valid decisions are retained. Later retries target only candidates
+                    # whose own decision is still missing or invalid.
+                    expected = current - decisions.keys() - oversized
+                    if not expected:
+                        break
+                    payload = relation_payload([review_packet(lookup[i]) for i in expected], sorted(expected),
+                                               tools_allowed=tools_allowed)
+                    request_prompt = prompt
+                    if repair_feedback:
+                        feedback = {**repair_feedback, "candidate_ids": sorted(expected)}
+                        if "errors" in feedback:
+                            feedback["errors"] = {i: error for i, error in feedback["errors"].items() if i in expected}
+                        request_prompt += ("\n【上次输出校验失败，请定向修复】只返回本次要求的candidate_id；"
+                                           "逐条输出完整合法decision，补齐所有必填字段，不要复用非法枚举。"
+                                           "kind表示关系语义，code只表示排除原因。校验错误如下：\n"
+                                           + json.dumps(feedback, ensure_ascii=False))
+                    if not request_fits(request_prompt, payload):
+                        if len(expected) == 1:
+                            identifier = next(iter(expected))
+                            oversized.add(identifier)
+                            lookup[identifier]["evidence"].append({
+                                "kind": "research_gap", "reason": "single_relation_context_oversized"})
+                            return []
+                        ordered = sorted(expected)
+                        midpoint = len(ordered) // 2
+                        logging.getLogger("semora.model").info(json.dumps({
+                            "event": "relationship.research.split", "review": kind,
+                            "candidate_count": len(ordered),
+                        }))
+                        left = await review_round(set(ordered[:midpoint]), has_data, tools_allowed,
+                                                  retry, repair_feedback)
+                        right = await review_round(set(ordered[midpoint:]), has_data, tools_allowed,
+                                                   retry, repair_feedback)
+                        return [*left, *right]
+                    response = None
+                    try:
+                        response = await complete(model, request_prompt, payload)
+                        from .relationship_research import normalize_research_response
+                        response = normalize_research_response(response)
+                        from .relationship_contracts import (ResearchOutput, CompactResearchOutput, DataResearchOutput,
+                                                             Decision, CompactDecision, DataCompactDecision)
+                        compact = isinstance(response, dict) and any('outcome' in d for d in response.get('decisions',[]) if isinstance(d,dict))
+                        response_contract = (DataResearchOutput if has_data else CompactResearchOutput) if compact else ResearchOutput
+                        decision_contract = (DataCompactDecision if has_data else CompactDecision) if compact else Decision
+                        # First retry keeps strict batch validation. From the second retry onward,
+                        # malformed business decisions affect only their own candidate.
+                        if retry == 0:
+                            response_contract.model_validate(response)
+                        elif not isinstance(response,dict) or not isinstance(response.get('decisions'),list):
+                            raise ValueError('invalid_structured_decision')
+                        values_out = response['decisions']
+                        legacy_requests = response.get('requests', []) if isinstance(response, dict) else []
+                        has_legacy_requests = isinstance(legacy_requests, list) and bool(legacy_requests)
+                        values_by_id = {}
+                        item_errors = {}
+                        for item_index, value in enumerate(values_out):
+                            identifier = value.get('candidate_id') if isinstance(value, dict) else None
+                            try:
+                                if retry >= 1:
+                                    decision_contract.model_validate(value)
+                                if not has_data and isinstance(value, dict) and 'coverage' in value:
+                                    raise ValueError('coverage_outside_data_review')
+                                parsed = decode_decision(value, lookup[identifier].get('condition_template',{}).get('guards',[])) if identifier in expected else None
+                                if not parsed or identifier not in expected or identifier in values_by_id:
+                                    raise ValueError('invalid_structured_decision')
+                                values_by_id[identifier] = parsed
+                            except Exception as item_exc:
+                                if retry == 0:
+                                    raise
+                                item_errors[str(identifier or f'index:{item_index}')] = {
+                                    'error_type': type(item_exc).__name__, 'error_message': str(item_exc)[:500]}
+                        if set(values_by_id) != expected and retry == 0 and not has_legacy_requests:
+                            raise ValueError('missing_structured_decisions')
+                        if not values_by_id and expected and not has_legacy_requests:
+                            # Empty/all-invalid batches have no valid decision to salvage yet.
+                            raise ValueError('missing_structured_decisions')
+                        missing_now = expected - values_by_id.keys()
+                        if retry >= 1 and missing_now:
+                            item_diagnostics.update(item_errors)
+                            repair_feedback = {'candidate_ids': sorted(missing_now), 'errors': {
+                                identifier: item_errors.get(identifier, {'error_message': '未返回合法decision'})
+                                for identifier in sorted(missing_now)}}
+                            logging.getLogger('semora.model').info(json.dumps({'event':'relationship.research.decisions_discarded',
+                                'review':kind,'attempt':retry+1,'required_ids':sorted(expected),'retained_ids':sorted(values_by_id),
+                                'discarded_ids':sorted(missing_now),'errors':item_errors},ensure_ascii=False))
+                        if missing_now and retry < 2 and not has_legacy_requests:
+                            decisions.update(values_by_id)
+                            continue
+                        parsed_response = values_by_id
+                        break
+                    except Exception as exc:
+                        from pydantic import ValidationError
+                        received = response.get('decisions', []) if isinstance(response, dict) else []
+                        received_ids = [v.get('candidate_id') for v in received if isinstance(v, dict)] if isinstance(received, list) else []
+                        diagnostic = {'kind': 'research_response_invalid', 'review': kind,
+                            'attempt': retry + 1, 'error_type': type(exc).__name__,
+                            'error_message': str(exc)[:1000],
+                            'error_code': str(exc) if str(exc) in {'invalid_structured_decision', 'missing_structured_decisions'} else None,
+                            'required_ids': sorted(expected),
+                            'missing_ids': sorted(expected - set(i for i in received_ids if isinstance(i, str))),
+                            'extra_ids': sorted(set(i for i in received_ids if isinstance(i, str)) - expected),
+                            'received_decisions': [{k: v.get(k) for k in ('candidate_id','outcome','kind','code','query_outcome','relationship_kind')}
+                                for v in received if isinstance(v, dict)] if isinstance(received, list) else [],
+                            'validation': [{'path': list(e['loc']), 'type': e['type']} for e in exc.errors()] if isinstance(exc, ValidationError) else []}
+                        repair_feedback = {'candidate_ids': sorted(expected), 'error_type': type(exc).__name__,
+                                           'error_message': str(exc)[:1500]}
+                        logging.getLogger('semora.model').info(json.dumps({'event': 'relationship.research.invalid', **diagnostic}, ensure_ascii=False))
+                        if retry == 2 or isinstance(exc, ModelRateLimitError):
+                            for identifier in expected:
+                                lookup[identifier]['evidence'].append({'kind':'research_gap','reason':type(exc).__name__, 'diagnostic': diagnostic})
+                            break
+                if parsed_response is None:
+                    return []
+                decisions.update(parsed_response)
+                if current - decisions.keys() and not has_legacy_requests:
+                    return []
+                requests = list(response.get("requests", [])) if has_legacy_requests else []
+                for value in values_out:
+                    if not isinstance(value, dict) or value.get("candidate_id") not in current:
+                        continue
+                    for gap in value.get("gaps", []):
+                        if isinstance(gap, dict) and gap.get("request") in {"definition", "profile"}:
+                            requests.append({"candidate_id": value["candidate_id"], "kind": gap["request"]})
+                return requests
+
             for group, group_fits in relation_batches([packet_for(c) for c in values], system + DATA_GUIDANCE):
                 current = {p["candidate_id"] for p in group}
                 if not group_fits:
@@ -93,132 +226,25 @@ async def run(candidates, packet_for, fetch, model, persist, progress):
                         lookup[identifier]["evidence"].append({"kind": "research_gap", "reason": "single_relation_context_oversized"})
                     continue
                 # Evidence changes start a new request; format retries reuse the same candidate facts.
-                item_diagnostics = {}
                 for attempt in range(3 if allow_tools else 1):
                     has_data = any(e.get("kind") == "value_profile" for i in current for e in lookup[i]["evidence"])
-                    prompt = with_data_guidance(system) if has_data else system
-                    parsed_response = None
-                    repair_feedback = None
-                    for retry in range(3):
-                        # Valid decisions are retained. Later retries target only candidates
-                        # whose own decision is still missing or invalid.
-                        expected = current - decisions.keys()
-                        if not expected:
-                            break
-                        payload = relation_payload([review_packet(lookup[i]) for i in expected], sorted(expected),
-                                                   tools_allowed=allow_tools and attempt < 2)
-                        request_prompt = prompt
-                        if repair_feedback:
-                            request_prompt += ("\n【上次输出校验失败，请定向修复】只返回本次要求的candidate_id；"
-                                               "逐条输出完整合法decision，补齐所有必填字段，不要复用非法枚举。"
-                                               "kind表示关系语义，code只表示排除原因。校验错误如下：\n"
-                                               + json.dumps(repair_feedback, ensure_ascii=False))
-                        response = None
-                        try:
-                            response = await complete(model, request_prompt, payload)
-                            from .relationship_research import normalize_research_response
-                            response = normalize_research_response(response)
-                            from .relationship_contracts import (ResearchOutput, CompactResearchOutput, DataResearchOutput,
-                                                                 Decision, CompactDecision, DataCompactDecision)
-                            compact = isinstance(response, dict) and any('outcome' in d for d in response.get('decisions',[]) if isinstance(d,dict))
-                            response_contract = (DataResearchOutput if has_data else CompactResearchOutput) if compact else ResearchOutput
-                            decision_contract = (DataCompactDecision if has_data else CompactDecision) if compact else Decision
-                            # First retry keeps strict batch validation. From the second retry onward,
-                            # malformed business decisions affect only their own candidate.
-                            if retry == 0:
-                                response_contract.model_validate(response)
-                            elif not isinstance(response,dict) or not isinstance(response.get('decisions'),list):
-                                raise ValueError('invalid_structured_decision')
-                            values_out = response['decisions']
-                            legacy_requests = response.get('requests', []) if isinstance(response, dict) else []
-                            has_legacy_requests = isinstance(legacy_requests, list) and bool(legacy_requests)
-                            values_by_id = {}
-                            item_errors = {}
-                            for item_index, value in enumerate(values_out):
-                                identifier = value.get('candidate_id') if isinstance(value, dict) else None
-                                try:
-                                    if retry >= 1:
-                                        decision_contract.model_validate(value)
-                                    if not has_data and isinstance(value, dict) and 'coverage' in value:
-                                        raise ValueError('coverage_outside_data_review')
-                                    parsed = decode_decision(value, lookup[identifier].get('condition_template',{}).get('guards',[])) if identifier in expected else None
-                                    if not parsed or identifier not in expected or identifier in values_by_id:
-                                        raise ValueError('invalid_structured_decision')
-                                    values_by_id[identifier] = parsed
-                                except Exception as item_exc:
-                                    if retry == 0:
-                                        raise
-                                    item_errors[str(identifier or f'index:{item_index}')] = {
-                                        'error_type': type(item_exc).__name__, 'error_message': str(item_exc)[:500]}
-                            if set(values_by_id) != expected and retry == 0 and not has_legacy_requests:
-                                raise ValueError('missing_structured_decisions')
-                            if not values_by_id and expected and not has_legacy_requests:
-                                # Empty/all-invalid batches have no valid decision to salvage yet.
-                                raise ValueError('missing_structured_decisions')
-                            missing_now = expected - values_by_id.keys()
-                            if retry >= 1 and missing_now:
-                                item_diagnostics.update(item_errors)
-                                repair_feedback = {'candidate_ids': sorted(missing_now), 'errors': {
-                                    identifier: item_errors.get(identifier, {'error_message': '未返回合法decision'})
-                                    for identifier in sorted(missing_now)}}
-                                logging.getLogger('semora.model').info(json.dumps({'event':'relationship.research.decisions_discarded',
-                                    'review':kind,'attempt':retry+1,'required_ids':sorted(expected),'retained_ids':sorted(values_by_id),
-                                    'discarded_ids':sorted(missing_now),'errors':item_errors},ensure_ascii=False))
-                            if missing_now and retry < 2 and not has_legacy_requests:
-                                decisions.update(values_by_id)
-                                continue
-                            parsed_response = values_by_id
-                            break
-                        except Exception as exc:
-                            from pydantic import ValidationError
-                            received = response.get('decisions', []) if isinstance(response, dict) else []
-                            received_ids = [v.get('candidate_id') for v in received if isinstance(v, dict)] if isinstance(received, list) else []
-                            diagnostic = {'kind': 'research_response_invalid', 'review': kind,
-                                'attempt': retry + 1, 'error_type': type(exc).__name__,
-                                'error_message': str(exc)[:1000],
-                                'error_code': str(exc) if str(exc) in {'invalid_structured_decision', 'missing_structured_decisions'} else None,
-                                'required_ids': sorted(expected),
-                                'missing_ids': sorted(expected - set(i for i in received_ids if isinstance(i, str))),
-                                'extra_ids': sorted(set(i for i in received_ids if isinstance(i, str)) - expected),
-                                'received_decisions': [{k: v.get(k) for k in ('candidate_id','outcome','kind','code','query_outcome','relationship_kind')}
-                                    for v in received if isinstance(v, dict)] if isinstance(received, list) else [],
-                                'validation': [{'path': list(e['loc']), 'type': e['type']} for e in exc.errors()] if isinstance(exc, ValidationError) else []}
-                            repair_feedback = {'candidate_ids': sorted(expected), 'error_type': type(exc).__name__,
-                                               'error_message': str(exc)[:1500]}
-                            logging.getLogger('semora.model').info(json.dumps({'event': 'relationship.research.invalid', **diagnostic}, ensure_ascii=False))
-                            if retry == 2:
-                                for identifier in expected:
-                                    lookup[identifier]['evidence'].append({'kind':'research_gap','reason':type(exc).__name__, 'diagnostic': diagnostic})
-                    if parsed_response is None:
-                        break
-                    decisions.update(parsed_response)
-                    # Give invalid IDs one final targeted repair. Only the last failed
-                    # attempt becomes per-candidate pending; valid siblings are untouched.
-                    if current - decisions.keys() and not has_legacy_requests:
+                    requests = await review_round(current, has_data, allow_tools and attempt < 2)
+                    if not requests:
                         break
                     added = False
-                    requests = response.get("requests", []) if isinstance(response, dict) else []  # legacy wire compatibility
-                    requests = list(requests) if isinstance(requests, list) else []
-                    for value in values_out:
-                        if not isinstance(value, dict) or value.get('candidate_id') not in current:
-                            continue
-                        for gap in value.get('gaps', []):
-                            if isinstance(gap, dict) and gap.get('request') in {'definition','profile'}:
-                                requests.append({'candidate_id':value['candidate_id'],'kind':gap['request']})
-                    if allow_tools and attempt < 2 and isinstance(requests, list):
+                    if allow_tools and attempt < 2:
                         for request in requests:
                             if isinstance(request, dict) and request.get("candidate_id") in current:
                                 added = await obtain(lookup[request["candidate_id"]], request.get("kind")) or added
-                    if not added and current <= decisions.keys():
+                    if not added:
                         break
-                    if added:
-                        # A decision made before new evidence must be revisited.
-                        for identifier in current:
-                            decisions.pop(identifier, None)
+                    # A decision made before new evidence must be revisited.
+                    for identifier in current:
+                        decisions.pop(identifier, None)
                 for identifier in current:
                     if identifier in decisions:
                         lookup[identifier]["evidence"].append({"kind": kind, **decisions[identifier]})
-                    else:
+                    elif identifier not in oversized:
                         gap = {"kind": "research_gap", "reason": "missing_valid_structured_decision"}
                         if identifier in item_diagnostics:
                             gap['diagnostic'] = item_diagnostics[identifier]

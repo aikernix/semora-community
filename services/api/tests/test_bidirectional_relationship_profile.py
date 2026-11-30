@@ -34,6 +34,7 @@ def test_cross_source_random_composite_keys_guards_and_duplicate_fanout(monkeypa
                                dict(side='target',field='kind',operator='eq',value='valid')])
     result = executor.profile_relationship(body)
     assert result['method'] == 'bidirectional_random_membership_v4'
+    assert result['guards_applied'] == [guard.model_dump() for guard in body.guards]
     assert result['forward']['source_nonnull_distinct_keys'] == 100
     assert result['forward']['directional_coverage'] <= .2
     assert result['reverse']['source_nonnull_distinct_keys'] == 21
@@ -77,7 +78,7 @@ def profile(forward=.01, reverse=1, matches=2):
 def proposed(stats, kind='entity_reference'):
     decision={**verdict('join'),'relationship_kind':kind}
     return dict(id='join',status='unresolved',evidence_grade='medium',scope='single_source',
-                source_columns=['ref'],target_columns=['code'],evidence=[
+                    source_columns=['ref'],target_columns=['code'],cardinality='N:1',evidence=[
                     dict(kind='value_profile',statistics=stats),dict(kind='model_semantic_review',**decision),
                     dict(kind='independent_review',**decision),dict(kind='join_contract',valid=True)])
 
@@ -88,6 +89,19 @@ def test_high_reverse_coverage_supports_nonunique_reference():
     finalize_relationships([c])
     assert c['status']=='accepted'
     assert 'target_uniqueness_unverified' not in c['evidence'][-1]['reasons']
+
+
+def test_coverage_must_be_measured_with_the_final_join_guards():
+    guards = [{'side': 'source', 'field': 'kind', 'operator': 'eq', 'value': 'included'}]
+    stats = profile()
+    candidate = proposed(stats)
+    candidate['evidence'][-1]['guards'] = guards
+    finalize_relationships([candidate])
+    assert candidate['evidence'][-1]['reasons'] == ['join_predicates_unverified']
+
+    stats['guards_applied'] = guards
+    finalize_relationships([candidate])
+    assert candidate['status'] == 'accepted'
 
 
 @pytest.mark.parametrize('initial', ['accepted', 'unresolved'])
@@ -195,6 +209,26 @@ def test_exact_eighty_percent_boundary_in_either_direction(forward,reverse,accep
     finalize_relationships([c])
     assert (c['status']=='accepted') is accepted
     assert c['evidence'][-1]['required_coverage']==.8
+
+
+@pytest.mark.parametrize('side, matched, total, cardinality, expected', [
+    ('forward', 71, 71, 'N:1', 'accepted'),
+    ('reverse', 4, 5, '1:N', 'accepted'),
+    ('forward', 57, 71, 'N:1', 'accepted'),
+    ('reverse', 56, 71, '1:N', 'unresolved'),
+    ('forward', 0, 0, 'N:1', 'unresolved'),
+    ('forward', 71, 71, 'unknown', 'unresolved'),
+])
+def test_small_samples_use_coverage_and_require_known_cardinality(side, matched, total, cardinality, expected):
+    stats = profile(0, 0, matches=0)
+    stats[side].update(source_nonnull_distinct_keys=total, matched_keys=matched,
+                       directional_coverage=matched/total if total else 0, source_exhausted=False)
+    c = proposed(stats)
+    c['cardinality'] = cardinality
+    finalize_relationships([c])
+    assert c['status'] == expected
+    if cardinality == 'unknown':
+        assert c['evidence'][-1]['reasons'] == ['cardinality_unverified']
 
 
 @pytest.mark.parametrize('kind', ['shared_entity','unknown','lineage'])

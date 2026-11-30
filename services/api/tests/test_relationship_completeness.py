@@ -115,7 +115,7 @@ def test_zero_matches_cannot_be_overridden_by_incomplete_data_claim():
 
 
 def test_large_reference_directory_is_paged_without_truncating_model_search_hits():
-    cards = {str(i): table('table_'+str(i), ['id', 'ref'], ['id']) for i in range(1000)}
+    cards = {str(i): table('table_'+str(i), ['id', 'ref'], ['id']) for i in range(2000)}
     for identifier, c in cards.items():
         c['table_id'] = identifier
     state = {}; d = Discovery(cards, None, state, lambda: None)

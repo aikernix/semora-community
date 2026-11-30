@@ -129,6 +129,7 @@ class CrossSourceDiscovery(KeywordDiscovery):
         return result
 
     def recall(self):
+        self.clear_incomplete('cross_retrieval')
         display = {}
         for source in self.source_ids:
             for normalized, record in self.keyword_records[source].items():
@@ -137,8 +138,14 @@ class CrossSourceDiscovery(KeywordDiscovery):
         oversized = []
         max_tables = int(os.getenv('CROSS_SOURCE_MAX_TABLES_PER_KEYWORD', '40'))
         for normalized, keyword in sorted(display.items()):
-            left = self.retrieve_side(self.left_source_id, keyword)
-            right = self.retrieve_side(self.right_source_id, keyword)
+            try:
+                left = self.retrieve_side(self.left_source_id, keyword)
+                right = self.retrieve_side(self.right_source_id, keyword)
+            except Exception as exc:
+                if self.fatal_error(exc):
+                    raise
+                self.mark_incomplete('cross_retrieval', {'keyword': keyword}, exc)
+                continue
             if not left['items'] or not right['items']:
                 continue
             if len(left['items']) > max_tables or len(right['items']) > max_tables:
@@ -259,7 +266,9 @@ class CrossSourceDiscovery(KeywordDiscovery):
         self.pair_evidence={}
         self.clear_incomplete('comparison_inputs')
         self.recall()
-        tasks = list(self.cross_regions())
+        completed_pairs = self.scope.setdefault('cross_completed_pairs', [])
+        covered = {tuple(pair) for pair in completed_pairs}
+        tasks = list(self.cross_regions(set(self.pair_evidence) - covered))
         proposals = self.scope.setdefault('proposals', {})
         failures = self.scope.setdefault('cross_failed_batches', [])
 
@@ -279,6 +288,8 @@ class CrossSourceDiscovery(KeywordDiscovery):
             for relation in result['relations']:
                 relation = self.attach_keyword_evidence(relation)
                 proposals[self.proposal_key(relation)] = relation
+            if not payload.get('partial_evidence'):
+                completed_pairs.extend(payload['comparison_pairs'])
             self.save()
 
         # A malformed or failed batch is a scoped gap, never a whole-job failure.

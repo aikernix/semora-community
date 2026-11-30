@@ -6,6 +6,13 @@ from app.settings import SettingsRepository
 from semora_contracts import SystemSettings
 
 
+def test_relationship_concurrency_defaults_to_five_and_preserves_legacy_updates():
+    repository = SettingsRepository(dsn="")
+    assert repository.get().relationship_model_concurrency == 5
+    repository.update(SystemSettings(relationship_model_concurrency=3), "admin")
+    assert repository.update(SystemSettings(query_timeout_seconds=15), "admin").relationship_model_concurrency == 3
+
+
 def test_settings_policy_is_versioned_and_hashed():
     repository = SettingsRepository(dsn=None)
     original = repository.get()

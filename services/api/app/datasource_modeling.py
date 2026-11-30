@@ -27,6 +27,45 @@ TERMINAL = {"completed", "completed_with_pending", "failed", "cancelled"}
 GENERIC_NAMES = {"id", "code", "name", "type", "status", "date"}
 
 
+def preserve_discovery_gaps(candidates, previous, table_maps, details):
+    """Keep previously published mappings inside a failed discovery scope."""
+    from .relationship_inputs import digest
+    from .relationship_normalization import join_signature
+
+    if not details.get("technical_incomplete"):
+        return 0
+    gaps = details.get("discovery_failures") or [{}]
+    pairs = {frozenset(pair) for gap in gaps for pair in gap.get("comparison_pairs", [])}
+    groups = [set(gap.get("table_ids", [])) for gap in gaps if not gap.get("comparison_pairs")]
+    agent_tables = {table for gap in gaps if gap.get("stage") == "analyzing_large_groups"
+                    for table in gap.get("table_ids", [])}
+    indexed = {join_signature(c): i for i, c in enumerate(candidates)}
+    retained = 0
+    for old in previous:
+        if old["status"] != "accepted":
+            continue
+        ends = [(old[f"{side}_datasource_id"], old[f"{side}_table_id"]) for side in ("source", "target")]
+        ids = {digest(list(endpoint))[:24] for endpoint in ends}
+        if (frozenset(ids) not in pairs and not ids & agent_tables
+                and not any(not group or ids <= group for group in groups)):
+            continue
+        columns = {side: {c["name"] for c in table_maps.get(sid, {}).get(tid, {}).get("columns", [])}
+                   for side, (sid, tid) in zip(("source", "target"), ends)}
+        if not all(p[side] in columns[side] for p in old["key_pairs"] for side in columns):
+            continue
+        if any(g["field"] not in columns[g["side"]] for g in old.get("condition_template", {}).get("guards", [])):
+            continue
+        index = indexed.get(join_signature(old))
+        if index is None:
+            candidates.append(old)
+        elif candidates[index]["status"] != "accepted" or candidates[index].get("research_pending"):
+            candidates[index] = old
+        else:
+            continue
+        retained += 1
+    return retained
+
+
 def _now() -> datetime:
     return datetime.now(UTC)
 
@@ -1063,15 +1102,6 @@ class ModelingService:
             raise ValueError('分析规则或结构资料已变化，请新建关键词任务；原结果仍可查看')
         return engine
 
-    def _withhold_incomplete(self,job,candidates):
-        details=job.get('details',{})
-        if not (details.get('technical_incomplete') or details.get('cross_failed_batches') or details.get('cross_pair_budget_exceeded')):
-            return False
-        self._update(job,'completed_with_pending','incomplete',100,
-            details={**details,'technical_incomplete':True,'relationships_updated':False,
-                     'unpublished_proposals':len(candidates)},completed_at=_now())
-        return True
-
     async def _run_relationship_stage(self, job):
         async with self.source_locks.setdefault(job['datasource_id'],asyncio.Lock()):
             try:
@@ -1122,7 +1152,7 @@ class ModelingService:
         if current and current['status'] not in TERMINAL:
             raise ValueError('已有分析任务正在运行')
         resumable=job['status']=='failed' or (job['status']=='completed_with_pending' and (
-            job.get('kind')=='cross_source' or job.get('details',{}).get('technical_incomplete')))
+            job.get('details',{}).get('technical_incomplete') or job.get('details',{}).get('research_pending')))
         if not resumable or not job.get('details', {}).get('checkpoint_ref'):
             raise ValueError('该任务没有可恢复的失败检查点')
         job.setdefault('details', {})['resume_research'] = True
@@ -1322,7 +1352,7 @@ class ModelingService:
         from semora_agent.model import structured_model
         from .relationship_keywords import KeywordDiscovery
         from .relationship_inputs import Checkpoints, build_inputs, digest, save_inputs, dialect_settings
-        from .relationship_research import research, factual_evidence
+        from .relationship_research import VERSION as RESEARCH_VERSION, research, factual_evidence
         from .relationship_normalization import join_signature
         from .query_relationships import validated_guards
         from .relationship_lineage import describe_view
@@ -1390,10 +1420,20 @@ class ModelingService:
                 unresolved_table_count=len(unresolved_tables),
                 discovery_covered_tables=max(0,len(cards)-len(unresolved_tables)))
             cross_gaps=int(job['details'].get('cross_failed_batches',0))+int(bool(job['details'].get('cross_pair_budget_exceeded')))
+            failures = list(gaps)
+            if discover:
+                failures.extend({'stage': 'comparing_cross_source', **v}
+                                for v in engine.scope.get('cross_failed_batches', []))
+            if job['details'].get('cross_pair_budget_exceeded'):
+                failures.append({'stage': 'comparing_cross_source', 'reason': 'cross_pair_budget_exceeded'})
+            if any(v['stage'] in {'keyword_inputs', 'extracting_keywords', 'retrieval', 'cross_retrieval'}
+                   for v in failures):
+                # Missing recall can hide a pairing anywhere in the catalog.
+                failures.append({'stage': 'recall_coverage', 'reason': 'incomplete_recall'})
             job['details'].update(technical_incomplete=bool(gaps or cross_gaps),
                 incomplete_count=len(gaps)+cross_gaps,
                 incomplete_stages=sorted({v['stage'] for v in gaps}|({'comparing_cross_source'} if cross_gaps else set())),
-                discovery_complete=not bool(gaps or cross_gaps))
+                discovery_complete=not bool(gaps or cross_gaps), discovery_failures=failures)
         by_id = {c["id"]: c for c in candidates}
         converted,discarded=convert_model_candidates(proposed,cards,table_maps,(job or {}).get('domain'))
         for c in converted:
@@ -1455,38 +1495,35 @@ class ModelingService:
             target = self.datasources.repository.get(c["target_datasource_id"])
             state["metrics"]["profile_requests"] = state["metrics"].get("profile_requests", 0) + 1
             profile = await self._profile(source, c, target if target.id != source.id else None)
-            if not _indexed(table_maps[c['target_datasource_id']][c['target_table_id']], c['target_columns'], unique=True):
-                try:
-                    if await verify_target_key(c):
-                        c['evidence'].append({'kind': 'verified_target_uniqueness', 'confirmed': True,
-                            'method': 'bounded_full_key_check', 'scope': 'current_data',
-                            'guards': c.get('condition_template', {}).get('guards', [])})
-                        profile['target_uniqueness'] = 'observed_current_data'
-                except Exception as exc:
-                    c['evidence'].append({'kind':'key_probe_unavailable','tool':'target_key','reason':type(exc).__name__})
             self.repository.save_column_profile(c, profile)
             return {"kind": "value_profile", "statistics": {k: v for k, v in profile.items() if k != "signature"}}
         observed_unique = {}
-        async def verify_target_key(c):
+        async def verify_key(c, side):
             from .relationship_key_probe import key_probe_queries
-            sid, tid = c["target_datasource_id"], c["target_table_id"]
-            guards = c.get('condition_template', {}).get('guards', [])
-            cache_key = (sid, tid, tuple(sorted(c["target_columns"])), digest(guards))
+            from semora_contracts.sql_compat import apply_pagination
+
+            sid, tid = c[f"{side}_datasource_id"], c[f"{side}_table_id"]
+            columns = c[f"{side}_columns"]
+            guards = [g for g in c.get('condition_template', {}).get('guards', []) if g['side'] == side]
+            cache_key = (sid, tid, tuple(sorted(columns)), digest(guards))
             if cache_key in observed_unique:
                 return observed_unique[cache_key]
             item = self.datasources.repository.get(sid)
             dialect, pagination = dialect_settings(item)
-            queries = key_probe_queries(tid, c['target_columns'], guards, dialect)
-            counts = []
-            for query in queries:
-                from semora_contracts.sql_compat import apply_pagination
+            duplicates, existence = key_probe_queries(tid, columns, guards, dialect, side=side)
+
+            async def count(query):
                 query = apply_pagination(query, dialect, pagination)
                 state["metrics"]["uniqueness_queries"] = state["metrics"].get("uniqueness_queries", 0) + 1
                 result = await self.executor_request("POST", "query", json={"sql": query.sql(dialect=dialect),
                     "datasource": {"datasource_id": item.id, "type": item.type, "secret_ref": item.secret_ref},
                     "timeout_ms": 10000, "max_rows": 1})
-                counts.append(int(result["rows"][0][0]) if result['rows'] else 0)
-            observed_unique[cache_key] = counts[0] == 0 and counts[1] > 0
+                return int(result["rows"][0][0]) if result['rows'] else None
+
+            duplicate_count = await count(duplicates)
+            if duplicate_count is None:
+                return None
+            observed_unique[cache_key] = False if duplicate_count else (True if await count(existence) else None)
             return observed_unique[cache_key]
 
         async def proven_unique(source_id, table_id, columns, seen=None):
@@ -1511,6 +1548,20 @@ class ModelingService:
                     return False
                 dep = matches[0]
             return await proven_unique(source_id, dep, [mapped[k] for k in columns], seen)
+
+        async def key_uniqueness(c, side, matches):
+            try:
+                if await proven_unique(c[f"{side}_datasource_id"], c[f"{side}_table_id"], c[f"{side}_columns"]):
+                    return True
+                # Membership lookup groups by the full key and applies the opposite side's filters.
+                if matches.get("status") != "unavailable" and matches.get("duplicate_matched_keys", 0) > 0:
+                    return False
+                return await verify_key(c, side)
+            except Exception as exc:
+                c['evidence'].append({'kind': 'key_probe_unavailable', 'tool': f'{side}_key',
+                                      'reason': type(exc).__name__})
+                return None
+
         for c in list(candidates):
             from .relationship_context import field_references
             source = table_maps[c["source_datasource_id"]][c["source_table_id"]]
@@ -1533,9 +1584,6 @@ class ModelingService:
             try:
                 if await proven_unique(c["target_datasource_id"], c["target_table_id"], c["target_columns"]):
                     c["evidence"].append({"kind": "target_unique_index", "confirmed": True})
-                elif str(target.get('kind', '')).upper() == 'VIEW' and await verify_target_key(c):
-                    c["evidence"].append({"kind": "verified_target_uniqueness", "confirmed": True,
-                        "method": "bounded_full_key_check", "scope": "current_data"})
             except Exception as exc:
                 if isinstance(exc,ValueError) and str(exc).startswith('Unknown source dialect'):
                     raise
@@ -1547,7 +1595,9 @@ class ModelingService:
                                   sorted(p['id'] for p in c.get('other_proposals', [])), GENERATOR_VERSION])
             cached = state["research"].get(fingerprint)
             force = (job or {}).get("details", {}).get("force") and not (job or {}).get("details", {}).get("resume_research")
-            if cached and not force and cached.get("global_review_reasons", []) == c.get("global_review_reasons", []) and any(e.get("kind") == "research_complete" for e in cached.get("evidence", [])):
+            if cached and not force and cached.get("global_review_reasons", []) == c.get("global_review_reasons", []) and any(
+                    e.get("kind") == "research_complete" and e.get("version") == RESEARCH_VERSION
+                    for e in cached.get("evidence", [])):
                 c.update(cached)
             c['evidence'] = [e for e in c['evidence'] if e.get('kind') != 'target_key_context']
             c['evidence'].append({'kind': 'target_key_context', 'primary_key': any(
@@ -1556,11 +1606,15 @@ class ModelingService:
         if job:
             job.setdefault('details',{})['discarded_candidates']=len(state.get('discarded_candidates',[]))
         async def persist(entries):
+            from .relationship_key_probe import cardinality_from_keys
+            from .relationship_profile import support
+
             for c in entries:
                 decisions = [next((e for e in reversed(c["evidence"]) if e.get("kind") == kind), {}) for kind in ("model_semantic_review", "independent_review")]
                 optional = next((e for e in reversed(c["evidence"]) if e.get("kind") == "review_policy"), {}).get("required") is False
                 if decisions[0] and optional and not decisions[1]:
                     decisions = [decisions[0]]
+                valid = False
                 if all(decisions):
                     guards = [validated_guards(c, d.get("additional_predicates", []), table_maps) for d in decisions]
                     valid = guards[0] is not None and all(g == guards[0] for g in guards)
@@ -1582,26 +1636,27 @@ class ModelingService:
                             except Exception as exc:
                                 c['evidence'].append({'kind':'tool_unavailable','tool':'profile',
                                     'reason':type(exc).__name__,'error_message':str(exc)[:500]})
-                target_unique = any(e.get("kind") in {"target_unique_index", "verified_target_uniqueness"} and e.get("confirmed") for e in c["evidence"])
-                if all(decisions) and all(d.get("query_outcome") == "usable" for d in decisions) and not target_unique:
-                    try:
-                        if await verify_target_key(c):
-                            c["evidence"].append({"kind": "verified_target_uniqueness", "confirmed": True,
-                                "method": "bounded_full_key_check", "scope": "current_data"})
-                    except Exception as exc:
-                        if isinstance(exc,ValueError) and str(exc).startswith('Unknown source dialect'):
-                            raise
-                        c['evidence'].append({'kind':'key_probe_unavailable','tool':'target_key',
-                            'reason':type(exc).__name__,'error_message':str(exc)[:500]})
-                source = table_maps[c["source_datasource_id"]][c["source_table_id"]]
-                su = _indexed(source, c["source_columns"], unique=True)
-                tu = any(e.get("kind") in {"target_unique_index", "verified_target_uniqueness"} and e.get("confirmed") for e in c["evidence"])
-                # Without proven uniqueness, plan for multiple matches rather
-                # than claiming an exact single match or blocking the relation.
-                c["cardinality"] = ("1:1" if su else "N:1") if tu else ("1:N" if su else "N:N")
-                c['evidence'] = [e for e in c['evidence'] if e.get('kind') != 'cardinality_basis']
-                c['evidence'].append({'kind':'cardinality_basis','source_unique_confirmed':su,
-                    'target_unique_confirmed':tu,'method':'declared_or_verified_keys_else_conservative_many'})
+                if c['evidence_grade'] not in {'foreign_key', 'manual'} and not c.get('reviewed_by'):
+                    if all(decisions):
+                        profile = next((e.get('statistics', {}) for e in reversed(c['evidence'])
+                                        if e.get('kind') == 'value_profile'), {})
+                        source = table_maps[c['source_datasource_id']][c['source_table_id']]
+                        su = True if _indexed(source, c['source_columns'], unique=True) else None
+                        tu = True if any(e.get('kind') == 'target_unique_index' and e.get('confirmed')
+                                         for e in c['evidence']) else None
+                        guards_match = not guards[0] or profile.get('guards_applied') == guards[0]
+                        if (valid and all(d.get('supported') and d.get('query_outcome') == 'usable' for d in decisions)
+                                and guards_match and support(profile)['high_coverage']):
+                            if su is None:
+                                su = await key_uniqueness(c, 'source', profile.get('reverse', {}))
+                            if tu is None:
+                                tu = await key_uniqueness(c, 'target', profile.get('forward', profile))
+                        c['cardinality'] = cardinality_from_keys(su, tu)
+                        c['evidence'] = [e for e in c['evidence'] if e.get('kind') != 'cardinality_basis']
+                        c['evidence'].append({'kind': 'cardinality_basis', 'source_key_unique': su,
+                                              'target_key_unique': tu, 'method': 'declared_or_verified_keys'})
+                    elif c['status'] != 'accepted':
+                        c['cardinality'] = 'unknown'
                 finalize_relationships([c], cross_source=c["scope"] == "cross_source")
                 latest_profile = next((e.get('statistics', {}) for e in reversed(c['evidence']) if e.get('kind') == 'value_profile'), {})
                 c['evidence'] = [e for e in c['evidence'] if not (e.get('kind') == 'tool_unavailable' and e.get('tool') == 'target_context')]
@@ -1745,6 +1800,9 @@ class ModelingService:
                     item = self.datasources.repository.record_scan(identifier, result)
                 tables = item.scan_result.get("tables") or []
                 schema_hash = tables_digest(tables)
+                details = job["details"]
+                if details.get("resume_research") and details.get("schema_hash") not in {None, schema_hash}:
+                    raise ValueError("表结构已变化，请重新分析关联关系")
                 if job.get('details',{}).get('metadata_only'):
                     self._update(job,'completed','metadata_complete',100,
                         details={**job['details'],'tables':len(tables),'schema_hash':schema_hash,'relationships_updated':False},
@@ -1791,12 +1849,14 @@ class ModelingService:
                 self._update(job, "profiling", "profiling", 40)
                 table_map = {table["id"]: table for table in tables}
                 await self._semantic_review(candidates, {identifier: table_map}, job, persisted_only)
-                if self._withhold_incomplete(job,candidates):return
                 # Human-disabled joins never re-enter the active or pending result sets, even with a new ID.
                 candidates[:] = [c for c in candidates if c["id"] not in disabled_ids and join_signature(c) not in disabled_signatures]
                 finalize_relationships(candidates)
                 from .query_relationships import deduplicate_query_edges
                 deduplicate_query_edges(candidates)
+                previous = (old_package or {}).get("payload", {}).get("relationshipRecords", saved)
+                previous = [c for c in previous if c["id"] not in disabled_ids and join_signature(c) not in disabled_signatures]
+                retained = preserve_discovery_gaps(candidates, previous, {identifier: table_map}, job["details"])
                 self.repository.replace_candidates(candidates, schema_hash, schema_hash, prune_source_id=identifier)
                 current_candidates = [{**c, "source_schema_hash": schema_hash, "target_schema_hash": schema_hash,
                     "profile_version": PROFILE_VERSION} for c in candidates if c["status"] == "accepted"]
@@ -1818,16 +1878,18 @@ class ModelingService:
                           "object_count": len(objects), "relation_count": len(relations)}
                 self._update(job, "building", "publishing", 99)
                 package = await self._commit_source_package(identifier,schema_hash,payload,tables)
-                pending_count = sum(c.get('research_pending') is True for c in candidates)
+                pending_count = int(job["details"].get("research_pending", 0))
+                partially_completed = pending_count or job["details"].get("technical_incomplete")
                 self._update(
                     job,
-                    "completed_with_pending" if pending_count else "completed",
-                    "complete_with_pending" if pending_count else "complete",
+                    "completed_with_pending" if partially_completed else "completed",
+                    "complete_with_pending" if partially_completed else "complete",
                     100,
                     details={
                         **job.get("details", {}),
                         "package_status": package_status,
                         "relationships_updated": True,
+                        "preserved_relations": retained,
                         "objects": package["object_count"],
                         "relations": package["relation_count"],
                         "not_generated": sum(c["status"] != "accepted" for c in candidates),
@@ -1996,19 +2058,24 @@ class ModelingService:
             saved = self.repository.list_cross_candidates(left.id, right.id, job['domain'])
             disabled_ids = {item['id'] for item in saved if item.get('status') == 'disabled'}
             disabled_signatures = {join_signature(item) for item in saved if item.get('status') == 'disabled'}
-            candidates = [item for item in saved if item.get('status') == 'accepted']
+            import copy
+            candidates = [copy.deepcopy(item) for item in saved if item.get('status') == 'accepted']
             self._update(job, "profiling", "profiling", 55)
             lmap = {table["id"]: table for table in left.scan_result.get("tables") or []}
             rmap = {table["id"]: table for table in right.scan_result.get("tables") or []}
             input_hashes = {left.id: tables_digest(list(lmap.values())), right.id: tables_digest(list(rmap.values()))}
+            details = job["details"]
+            if details.get("resume_research") and details.get("analysis_schema_hashes", input_hashes) != input_hashes:
+                raise ValueError("跨源表结构已变化，请重新分析关联关系")
+            details["analysis_schema_hashes"] = input_hashes
             await self._semantic_review(candidates, {left.id: lmap, right.id: rmap}, job)
             if any(tables_digest(self.datasources.repository.get(sid).scan_result.get("tables") or []) != fingerprint for sid, fingerprint in input_hashes.items()):
                 raise ValueError("跨源研究期间结构已变化，请重新分析")
-            if self._withhold_incomplete(job,candidates):return
             candidates[:] = [item for item in candidates if item['id'] not in disabled_ids and join_signature(item) not in disabled_signatures]
             finalize_relationships(candidates, cross_source=True)
             from .query_relationships import deduplicate_query_edges
             deduplicate_query_edges(candidates)
+            retained = preserve_discovery_gaps(candidates, saved, {left.id: lmap, right.id: rmap}, job["details"])
             if self.repository.get_job(job['id']).get('details',{}).get('cancel_requested'):
                 raise asyncio.CancelledError()
             # Publication is one final, non-cancellable commit boundary.
@@ -2018,16 +2085,18 @@ class ModelingService:
                     input_hashes[candidate['source_datasource_id']], input_hashes[candidate['target_datasource_id']])
             if self.ontology:
                 await self._apply_cross_relations(job["domain"], candidates, (left.id, right.id))
-            discovery_pending = int(job.get('details', {}).get('cross_failed_batches', 0)) + int(bool(job.get('details', {}).get('cross_pair_budget_exceeded')))
-            pending_count = sum(c.get('research_pending') is True for c in candidates) + discovery_pending
+            pending_count = max(int(job["details"].get("research_pending", 0)),
+                                sum(c.get("research_pending") is True for c in candidates))
+            partially_completed = pending_count or job["details"].get("technical_incomplete")
             self._update(
                 job,
-                "completed_with_pending" if pending_count else "completed",
-                "complete_with_pending" if pending_count else "complete",
+                "completed_with_pending" if partially_completed else "completed",
+                "complete_with_pending" if partially_completed else "complete",
                 100,
                 details={
                     **job.get('details',{}),
                     "relationships_updated": True,
+                    "preserved_relations": retained,
                     "candidates": len(candidates),
                     "accepted": sum(item["status"] == "accepted" for item in candidates),
                     "not_generated": sum(c["status"] != "accepted" for c in candidates),

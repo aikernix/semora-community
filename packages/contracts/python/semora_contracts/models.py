@@ -469,6 +469,7 @@ class SystemSettings(BaseModel):
     explain_timeout_seconds: int = Field(default=EXPLAIN_TIMEOUT_DEFAULT_SECONDS, ge=1)
     max_result_rows: int = Field(default=RESULT_DEFAULT_ROWS, ge=1)
     max_result_mb: int = Field(default=RESULT_DEFAULT_MIB, ge=1)
+    relationship_model_concurrency: int = Field(default=5, ge=1, le=64)
     preview_rows: int = Field(default=100, ge=1, le=1000)
     version: int = Field(default=1, ge=1)
     policy_version: str = ""

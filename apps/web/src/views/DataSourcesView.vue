@@ -50,6 +50,7 @@ function isTableScan(job?: Record<string, any> | null) {
 const latestJob = computed(() => selected.value?.onboarding || null)
 const activeOnboarding = computed(() => isTableScan(latestJob.value) ? selected.value?.relationshipJob || null : latestJob.value)
 const scanJob = computed(() => isTableScan(latestJob.value) ? latestJob.value : null)
+const onlineAnalysisIncomplete = computed(() => Boolean(activeOnboarding.value?.details?.technical_incomplete || activeOnboarding.value?.details?.research_pending))
 const analysisRunning = computed(() => isModelingActive(activeOnboarding.value))
 const scanOutcome = computed(() => {
   const job = scanJob.value
@@ -218,8 +219,8 @@ onUnmounted(()=>{disposed=true;if(poller)clearTimeout(poller)})
             <section class="task-panel detail-panel">
               <div class="detail-panel-heading">
                 <h3>任务执行情况</h3>
-                <t-tag variant="light" :theme="analysisRunning ? 'primary' : activeOnboarding?.status === 'failed' ? 'danger' : activeOnboarding?.details?.technical_incomplete ? 'warning' : 'default'">
-                  {{ analysisRunning ? '进行中' : activeOnboarding?.status === 'cancelled' ? '已取消' : activeOnboarding?.status === 'failed' ? '失败' : activeOnboarding?.details?.technical_incomplete ? '部分未完成' : activeOnboarding ? '已结束' : '尚无关联分析' }}
+                <t-tag variant="light" :theme="analysisRunning ? 'primary' : activeOnboarding?.status === 'failed' ? 'danger' : onlineAnalysisIncomplete ? 'warning' : 'default'">
+                  {{ analysisRunning ? '进行中' : activeOnboarding?.status === 'cancelled' ? '已取消' : activeOnboarding?.status === 'failed' ? '失败' : onlineAnalysisIncomplete ? '部分未完成' : activeOnboarding ? '已结束' : '尚无关联分析' }}
                 </t-tag>
               </div>
               <div v-if="activeOnboarding" class="task-state">
@@ -233,15 +234,16 @@ onUnmounted(()=>{disposed=true;if(poller)clearTimeout(poller)})
                     <span v-if="analysisRunning">{{ activeOnboarding.progress || 0 }}%</span>
                   </div>
                   <t-progress v-if="analysisRunning" :percentage="activeOnboarding.progress || 0" :label="false" size="small" />
-                  <p v-if="analysisRunning">{{ activeOnboarding.status === 'cancelling' ? '正在停止任务，请稍候。' : activeOnboarding.phase === 'publishing' ? '正在发布完整结果，请稍候。' : '后台处理中，已扫描的数据表仍可正常查看。' }}</p>
+                  <p v-if="analysisRunning">{{ activeOnboarding.status === 'cancelling' ? '正在停止任务，请稍候。' : activeOnboarding.phase === 'publishing' ? '正在发布本轮结果，请稍候。' : '后台处理中，已扫描的数据表仍可正常查看。' }}</p>
                 </template>
+                <p v-if="!analysisRunning && onlineAnalysisIncomplete && activeOnboarding.details?.relationships_updated">已发布本轮确认的关联。可继续处理未完成批次。</p>
                 <p v-if="activeOnboarding.error" class="error-text">{{ activeOnboarding.error }}</p>
               </div>
               <dl class="task-facts">
                 <div><dt>已扫描数据表</dt><dd>{{ selected.objects }}</dd></div>
                 <div><dt>最近扫描</dt><dd>{{ selected.last_scan_at ? new Date(selected.last_scan_at).toLocaleString() : '暂无记录' }}</dd></div>
               </dl>
-              <div v-if="canManage" class="task-actions"><t-button variant="outline" :disabled="modelingBusy||!!modelingAction" @click="rescan"><template #icon><RefreshIcon/></template>重新扫描表信息</t-button><t-button variant="outline" :loading="modelingAction==='analyze'" :disabled="modelingBusy||!!modelingAction" @click="analyzeRelations">重新分析关联关系</t-button><t-button v-if="(activeOnboarding?.status==='failed'||activeOnboarding?.details?.technical_incomplete)&&activeOnboarding?.details?.checkpoint_ref" variant="outline" :loading="modelingAction==='resume'" :disabled="modelingBusy||!!modelingAction" @click="resumeAnalysis">继续上次分析</t-button><t-button v-if="analysisRunning" theme="danger" variant="outline" :loading="modelingAction==='cancel'||activeOnboarding?.status==='cancelling'" :disabled="!canCancelModeling||!!modelingAction" @click="cancelModeling">取消任务</t-button></div>
+              <div v-if="canManage" class="task-actions"><t-button variant="outline" :disabled="modelingBusy||!!modelingAction" @click="rescan"><template #icon><RefreshIcon/></template>重新扫描表信息</t-button><t-button variant="outline" :loading="modelingAction==='analyze'" :disabled="modelingBusy||!!modelingAction" @click="analyzeRelations">重新分析关联关系</t-button><t-button v-if="(activeOnboarding?.status==='failed'||onlineAnalysisIncomplete)&&activeOnboarding?.details?.checkpoint_ref" variant="outline" :loading="modelingAction==='resume'" :disabled="modelingBusy||!!modelingAction" @click="resumeAnalysis">继续上次分析</t-button><t-button v-if="analysisRunning" theme="danger" variant="outline" :loading="modelingAction==='cancel'||activeOnboarding?.status==='cancelling'" :disabled="!canCancelModeling||!!modelingAction" @click="cancelModeling">取消任务</t-button></div>
               <p v-if="scanOutcome" class="scan-outcome" :class="{ 'error-text': !scanOutcome.success }" role="status">{{ scanOutcome.message }}</p>
             </section>
           </div>

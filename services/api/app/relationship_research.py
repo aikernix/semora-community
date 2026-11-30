@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-VERSION = "query-relationship-research-v23-bidirectional-coverage80"
+VERSION = "query-relationship-research-v24-coverage80-cardinality"
 
 
 def factual_evidence(evidence):

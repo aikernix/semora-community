@@ -146,8 +146,17 @@ def test_missing_full_join_predicate_never_publishes():
     assert 'join_predicates_unresolved' in c['evidence'][-1]['reasons']
 
 
-@pytest.mark.parametrize('view, population, expected, duplicates', [(False,20,1,0),(True,20,1,0),(True,0,0,0),(True,20,1,3)])
-def test_full_pipeline_publishes_cross_named_reference_and_persists_review_candidates(monkeypatch, tmp_path, view, population, expected, duplicates):
+@pytest.mark.parametrize('view, population, source_duplicates, target_duplicates, cardinality', [
+    (False, 20, 0, 0, '1:1'),
+    (False, 20, 3, 0, 'N:1'),
+    (True, 20, 0, 3, '1:N'),
+    (True, 20, 3, 3, 'N:N'),
+    (True, 0, 0, 0, 'unknown'),
+    (False, 20, None, 0, 'unknown'),
+])
+def test_full_pipeline_publishes_cross_named_reference_and_persists_review_candidates(
+    monkeypatch, tmp_path, view, population, source_duplicates, target_duplicates, cardinality
+):
     from types import SimpleNamespace
     from semora_agent.model import structured_model
     from app.datasource_modeling import ModelingService
@@ -184,9 +193,12 @@ def test_full_pipeline_publishes_cross_named_reference_and_persists_review_candi
             assert kwargs['json']['timeout_ms']==10000
             sql=kwargs['json']['sql']
             assert 'LIMIT 1' in sql
+            duplicates = source_duplicates if 'ENROLLMENT' in sql else target_duplicates
+            if duplicates is None:
+                raise TimeoutError('key verification timed out')
             return {'rows':[[duplicates if 'duplicates' in sql else population]]}
         assert path=='datasources/profile-relationship'
-        return {'source_nonnull_distinct_keys':10,'source_exhausted':True,
+        return {'source_nonnull_distinct_keys':10 if population else 0,'source_exhausted':False,
                 'directional_coverage':1. if population else 0.,'matched_keys':10 if population else 0}
     monkeypatch.setattr(structured_model,'complete_json',model)
     monkeypatch.setenv('RELATIONSHIP_CHECKPOINT_DIR',str(tmp_path))
@@ -196,15 +208,14 @@ def test_full_pipeline_publishes_cross_named_reference_and_persists_review_candi
     asyncio.run(service._run_onboarding(job))
     assert job['status']=='completed',job.get('error')
     package=repo.get_package('ds')
-    assert package['relation_count']==expected
-    if expected:
+    assert package['relation_count'] == int(cardinality != 'unknown')
+    if cardinality != 'unknown':
         assert package['payload']['relationshipRecords'][0]['key_pairs']==[{'source':'STU_ID','target':'ID'}]
-        if duplicates:
-            assert package['payload']['relationshipRecords'][0]['cardinality']=='N:N'
     assert len(repo.memory_candidates)==1
     persisted=next(iter(repo.memory_candidates.values()))
     assert persisted['source_datasource_id']=='ds'
-    assert persisted['status']==('accepted' if expected else 'unresolved')
+    assert persisted['status']==('accepted' if cardinality != 'unknown' else 'unresolved')
+    assert persisted['cardinality']==cardinality
     assert 'query_table_roles' not in job['details']
 
 

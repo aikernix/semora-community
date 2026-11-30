@@ -120,6 +120,7 @@ export interface SystemSettings {
   explain_timeout_seconds: number
   max_result_rows: number
   max_result_mb: number
+  relationship_model_concurrency: number
   preview_rows: number
   version: number
   policy_version: string

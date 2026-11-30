@@ -731,6 +731,7 @@ def profile_relationship(body: ProfileInput, x_semora_internal_token: str | None
         raise HTTPException(503,{'message':'双向随机采样均未取得数据证据，请查看验证日志',
             'profile_id':profile_id,'directions':{'forward':forward,'reverse':reverse}})
     return {**forward, 'method':'bidirectional_random_membership_v4',
+            'guards_applied':[g.model_dump() for g in body.guards],
             'sample_budget':body.sample_rows,'sampling_unit':'distinct_keys',
             'sampling_method':'independent_directional_sampling','profile_id':profile_id,'raw_values_retained':False,
             'forward':{k:v for k,v in forward.items() if k!='signature'},

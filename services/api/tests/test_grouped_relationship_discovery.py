@@ -57,7 +57,8 @@ def test_oversized_regions_preserve_cross_pairs():
     assert all(request_size(SYSTEM,t)<=REQUEST_LIMIT for t in tasks)
 
 
-def test_shared_concurrency_limit_applies_to_separate_discovery_and_research_calls():
+def test_shared_concurrency_limit_applies_to_separate_discovery_and_research_calls(monkeypatch):
+    monkeypatch.setattr('app.relationship_capacity.model_concurrency', lambda: 3)
     class Model:
         active=0;peak=0
         async def complete_json(self,*args):

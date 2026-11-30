@@ -17,6 +17,39 @@ def client_with_transport(monkeypatch, handler):
     return client
 
 
+def test_relationship_429_waits_then_retries_only_the_failed_request(monkeypatch):
+    from app.relationship_context import complete
+    from semora_agent.model import ModelRateLimitError
+
+    async def scenario():
+        calls, waits = [], []
+
+        def respond(request):
+            batch = json.loads(request.content)['messages'][-1]['content']
+            calls.append(batch)
+            if batch == '{"failed":true}' and calls.count(batch) == 1:
+                return httpx.Response(429, headers={'Retry-After': '7'}, json={})
+            if batch == '{"exhausted":true}':
+                return httpx.Response(429, headers={'Retry-After': '9'}, json={})
+            return httpx.Response(200, json={'choices': [{'message': {'content': '{"ok":true}'}}]})
+
+        async def wait(delay):
+            waits.append(delay)
+
+        model = client_with_transport(monkeypatch, respond)
+        monkeypatch.setenv('LLM_STREAM_ENABLED', 'false')
+        monkeypatch.setattr('app.relationship_context.sleep', wait)
+        assert await complete(model, 'test', {'ok': True}) == {'ok': True}
+        assert await complete(model, 'test', {'failed': True}) == {'ok': True}
+        with pytest.raises(ModelRateLimitError):
+            await complete(model, 'test', {'exhausted': True})
+        assert calls == ['{"ok":true}', '{"failed":true}', '{"failed":true}',
+                         '{"exhausted":true}', '{"exhausted":true}']
+        assert waits == [7, 9]
+
+    asyncio.run(scenario())
+
+
 def test_opt_in_logs_capture_actual_public_requests_and_responses_with_run_correlation(monkeypatch):
     from semora_agent.model_diagnostics import bind_run_log,logger
     from semora_contracts import QueryRun

@@ -428,7 +428,7 @@ def test_context_deduplicates_fields_and_trims_oversized_history():
     fitted=engine.fit_agent_payload(AGENT_SYSTEM,payload)
     columns=[f for r in fitted['recent_results'] for t in r['result'].get('tables',[]) for f in t['columns']]
     assert len(columns)==len(card['columns']) and fitted['catalog']['items']==[]
-    payload['recent_results'].append({'tool':'definition','result':{'definition':'x'*100000}})
+    payload['recent_results'].append({'tool':'definition','result':{'definition':'x'*REQUEST_LIMIT}})
     fitted=engine.fit_agent_payload(AGENT_SYSTEM,payload)
     assert request_size(AGENT_SYSTEM,fitted)<=REQUEST_LIMIT and fitted['context_trimmed']
     huge={**card,'comment':'x'*50000,'matched_fields':card['columns']*10000}
@@ -589,6 +589,31 @@ def test_failed_keyword_batch_does_not_cancel_siblings_and_resume_reuses_success
     assert asyncio.run(resumed.extract_keywords())==['entity_ref']
     assert not resumed.incomplete_units() and resumed.stage_result('keywords')['complete']
     assert all(model.calls.count(key)==count for key,count in completed_calls.items())
+
+
+def test_failed_recall_keyword_keeps_successful_recall_and_resumes(monkeypatch):
+    source, state = cards(2), {}
+    engine = KeywordDiscovery(source, None, state, lambda: None)
+    words = ['entity_ref', 'record_0']
+    engine.work.claim('keywords', 'batch')
+    engine.work.finish('keywords', 'batch', {'keywords': words}, words)
+    engine.finish_stage('keywords', {'keyword_count': 2})
+    original = engine.retrieve
+
+    def retrieve(keyword):
+        if keyword == 'record_0':
+            raise TimeoutError('fixture')
+        return original(keyword)
+
+    monkeypatch.setattr(engine, 'retrieve', retrieve)
+    assert [row['keyword'] for row in asyncio.run(engine.retrieve_all())] == ['entity_ref']
+    assert engine.groups()
+    assert [gap['keyword'] for gap in engine.incomplete_units()] == ['record_0']
+
+    resumed = KeywordDiscovery(source, None, state, lambda: None)
+    results = asyncio.run(resumed.retrieve_all())
+    assert {row['keyword'] for row in results} == set(words)
+    assert not resumed.incomplete_units()
 
 
 def test_parallel_waves_preserve_earlier_gaps_and_storage_failures_abort():

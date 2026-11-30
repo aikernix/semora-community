@@ -7,6 +7,8 @@ import json
 import logging
 import os
 import time
+from semora_agent.model import ModelRateLimitError
+from .relationship_capacity import model_concurrency
 from .relationship_context import complete, request_size, REQUEST_LIMIT
 from .relationship_inputs import digest
 
@@ -228,6 +230,8 @@ class Discovery:
                     self.state.setdefault("response_failures", []).append(diagnostic)
                     self.save()
                     logging.getLogger("semora.model").info(json.dumps({"event": "relationship.response.invalid", "job_id": self.state.get("job_id"), **diagnostic}, ensure_ascii=False))
+                    if isinstance(exc, ModelRateLimitError):
+                        raise
                     if attempt == 2:
                         pairs = payload.get('comparison_pairs', [])
                         if isinstance(exc, DiscoveryIncomplete) and phase == 'compare' and len(pairs) > 1:
@@ -281,7 +285,7 @@ class Discovery:
                 self.save()
                 if self.progress:
                     await self.progress(stage, self.state['stage_done'], len(payloads))
-        outcomes = await asyncio.gather(*(worker() for _ in range(3)), return_exceptions=True)
+        outcomes = await asyncio.gather(*(worker() for _ in range(model_concurrency())), return_exceptions=True)
         for outcome in outcomes:
             if isinstance(outcome, BaseException):
                 raise outcome

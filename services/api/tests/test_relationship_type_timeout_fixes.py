@@ -66,7 +66,12 @@ def test_model_proposals_are_not_filtered_by_type_family(monkeypatch,tmp_path,id
     repository=ModelingRepository(dsn='')
     service=ModelingService(SimpleNamespace(repository=SimpleNamespace(get=lambda _:record)),None,repository=repository)
     async def profile(*args):
-        return {'source_nonnull_distinct_keys': 2, 'source_exhausted': True, 'directional_coverage': 1}
+        return {
+            'method': 'bidirectional_random_membership_v4',
+            'forward': {'source_nonnull_distinct_keys': 2, 'matched_keys': 2, 'directional_coverage': 1},
+            'reverse': {'source_nonnull_distinct_keys': 2, 'matched_keys': 2, 'directional_coverage': 1,
+                        'duplicate_matched_keys': 1},
+        }
     monkeypatch.setattr(service, '_profile', profile)
     async def run():
         job=service.start('ds',relations_only=True,fresh=True)

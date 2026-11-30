@@ -67,6 +67,8 @@ class SettingsRepository:
         return self._settings.model_copy(deep=True)
 
     def update(self, value: SystemSettings, actor: str) -> SystemSettings:
+        if "relationship_model_concurrency" not in value.model_fields_set:
+            value.relationship_model_concurrency = self._settings.relationship_model_concurrency
         value.version = self._settings.version + 1
         value.updated_at = datetime.now(timezone.utc)
         value.updated_by = actor

@@ -23,7 +23,7 @@ FIELD_ROLES = {"identifier", "reference", "polymorphic_reference", "discriminato
 
 
 async def classify_tables(tables, model, saved=None, checkpoint=None, extra_protected=None):
-    """Normally 10–15 whole tables, with a hard 64 KB request ceiling."""
+    """Normally 10–15 whole tables, bounded by the relationship request ceiling."""
     result = dict(saved or {})
     packets = []
     protected = protected_fields(tables)

@@ -144,7 +144,7 @@ def test_failed_batch_does_not_block_other_cross_source_pairs():
     engine.recall()
     pairs = sorted(engine.pair_evidence)
     model.invalid_pair = pairs[1]
-    engine.cross_regions = lambda: iter([payloads_for_pair(engine, pair) for pair in pairs])
+    engine.cross_regions = lambda remaining: iter(payloads_for_pair(engine, pair) for pair in sorted(remaining))
     proposals = asyncio.run(engine.run())
     assert len(proposals) == len(pairs) - 1
     assert engine.summary['cross_failed_batches'] == 0
@@ -164,6 +164,35 @@ def test_large_keyword_is_batched_instead_of_skipped(monkeypatch):
     assert len(engine.recall())==4
     assert engine.summary['cross_oversized_keywords']
     assert sum(len(p['comparison_pairs']) for p in engine.cross_regions())==4
+
+
+def test_cross_resume_retries_only_failed_pairs_even_on_repeated_failure():
+    _, cards = fixture()
+    records = {source: {'客户编号': {'keyword': '客户编号', 'items': None}} for source in ('a', 'b')}
+    engine, state = engine_for(cards, records)
+    failed = min(engine.recall())
+    broken = True
+
+    class Model(CrossModel):
+        async def complete_json(self, system, user):
+            payload = json.loads(user)
+            if broken and tuple(payload['comparison_pairs'][0]) == failed:
+                self.calls.append(payload)
+                raise TimeoutError('fixture')
+            return await super().complete_json(system, user)
+
+    model = Model(cards)
+    for attempt in range(3):
+        engine = CrossSourceDiscovery(cards, model, state, lambda: None, repository=SimpleNamespace(dsn=''),
+            left_source_id='a', right_source_id='b', keyword_records=records)
+        engine.cross_regions = lambda remaining: iter(payloads_for_pair(engine, pair) for pair in sorted(remaining))
+        model.calls.clear()
+        broken = attempt < 2
+        proposals = asyncio.run(engine.run())
+        assert len(proposals) == (3 if broken else 4)
+        assert engine.summary['cross_failed_batches'] == int(broken)
+        if attempt:
+            assert {tuple(payload['comparison_pairs'][0]) for payload in model.calls} == {failed}
 
 
 def test_pair_budget_is_explicitly_incomplete_and_never_cached_complete(monkeypatch):
@@ -230,6 +259,7 @@ def test_cross_job_persists_candidates_preserves_disabled_and_scopes_pending():
     disabled['reviewed_by'] = 'reviewer'
     repository.replace_candidates([disabled], left_hash, right_hash)
     good = _candidate('a','b',source,['account_id'],account,['id'],'cross_source',[],status='accepted',domain='demo')
+    good['evidence_grade'] = 'manual'
     records = {
         'a':SimpleNamespace(id='a', status='healthy', scan_result={'tables':left_tables}),
         'b':SimpleNamespace(id='b', status='healthy', scan_result={'tables':right_tables}),
@@ -238,13 +268,13 @@ def test_cross_job_persists_candidates_preserves_disabled_and_scopes_pending():
     service.datasources = SimpleNamespace(repository=SimpleNamespace(get=lambda key:records[key]))
     async def review(candidates, table_maps, job, **kwargs):
         candidates.extend([dict(disabled), dict(good)])
-        job['details']['cross_failed_batches'] = 1
+        job['details'].update(cross_failed_batches=1, technical_incomplete=True)
     service._semantic_review = review
     job = repository.create_job('a', kind='cross_source', peer_datasource_id='b', domain='demo')
     asyncio.run(service._run_cross_source(job))
     values = repository.list_cross_candidates('a','b','demo')
     assert job['status'] == 'completed_with_pending'
     assert next(item for item in values if item['id']==disabled['id'])['status'] == 'disabled'
-    assert not any(item['id']==good['id'] for item in values)
-    assert job['phase']=='incomplete'
-    assert job['details']['relationships_updated'] is False
+    assert next(item for item in values if item['id']==good['id'])['status'] == 'accepted'
+    assert job['phase']=='complete_with_pending'
+    assert job['details']['relationships_updated'] is True

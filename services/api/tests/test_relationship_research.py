@@ -1,4 +1,7 @@
 import asyncio
+import json
+
+import pytest
 
 from app.relationship_evidence import finalize_relationships
 from app.relationship_research import research, batches
@@ -43,6 +46,85 @@ async def verified_profile(*args):
     direction={'source_nonnull_distinct_keys':100,'matched_keys':100,'directional_coverage':1}
     return {'kind':'value_profile','statistics':{'method':'bidirectional_random_membership_v4',
             **direction,'forward':dict(direction),'reverse':dict(direction)}}
+
+
+@pytest.mark.parametrize("oversized_candidate", [False, True])
+def test_review_splits_after_profile_enlarges_the_actual_request(oversized_candidate):
+    from app.relationship_context import REQUEST_LIMIT, request_size
+
+    identifiers = ["a", "b", "c", "d"]
+    values = [candidate(identifier) for identifier in identifiers]
+    reviews = []
+    fetched = []
+
+    class Model:
+        async def complete_json(self, system, user):
+            packet = json.loads(user)
+            ids = sorted(p["candidate_id"] for p in packet["candidates"])
+            assert request_size(system, packet) <= 128_000 == REQUEST_LIMIT
+            if not any(e["kind"] == "value_profile" for p in packet["candidates"] for e in p["evidence"]):
+                assert ids == identifiers
+                return {"decisions": [], "requests": [{"candidate_id": i, "kind": "profile"} for i in ids]}
+            reviews.append(ids)
+            return {"decisions": [verdict(i) for i in ids]}
+
+    async def fetch(row, kind):
+        fetched.append(row["id"])
+        profile = await verified_profile()
+        size = REQUEST_LIMIT if oversized_candidate and row["id"] == "a" else 40_000
+        profile["statistics"]["extra_context"] = "x" * size
+        return profile
+
+    async def persist(rows):
+        finalize_relationships(rows)
+
+    async def progress(*args):
+        pass
+
+    asyncio.run(research(values, lambda c: {"candidate_id": c["id"], "evidence": c["evidence"]},
+                         fetch, Model(), persist, progress))
+    assert sorted(fetched) == identifiers
+    assert reviews == ([["b"], ["c", "d"]] if oversized_candidate else [["a", "b"], ["c", "d"]])
+    assert [r["id"] for r in values if r["status"] == "accepted"] == (
+        identifiers[1:] if oversized_candidate else identifiers)
+    if oversized_candidate:
+        assert any(e.get("reason") == "single_relation_context_oversized" for e in values[0]["evidence"])
+
+
+def test_review_splits_when_retry_feedback_exceeds_the_request_limit():
+    from app.relationship_context import REQUEST_LIMIT, relation_payload, request_size
+    from app.relationship_research import DATA_GUIDANCE, SYSTEM
+
+    values = [candidate("a"), candidate("b")]
+    calls = []
+
+    def packet(row):
+        return {"candidate_id": row["id"], "evidence": row["evidence"]}
+
+    full_payload = relation_payload([packet(v) for v in values], tools_allowed=True)
+    padding = (REQUEST_LIMIT - request_size(SYSTEM + DATA_GUIDANCE, full_payload) - 800) // 2
+    for row in values:
+        row["evidence"][0]["context"] = "x" * padding
+
+    class Model:
+        async def complete_json(self, system, user):
+            payload = json.loads(user)
+            ids = sorted(p["candidate_id"] for p in payload["candidates"])
+            assert request_size(system, payload) <= REQUEST_LIMIT
+            calls.append(ids)
+            if len(ids) == 2:
+                raise ValueError("invalid response " * 100)
+            return {"decisions": [verdict(i) for i in ids]}
+
+    async def persist(rows):
+        finalize_relationships(rows)
+
+    async def progress(*args):
+        pass
+
+    asyncio.run(research(values, packet, verified_profile, Model(), persist, progress))
+    assert calls == [["a", "b"], ["a"], ["b"]]
+    assert all(row["status"] == "accepted" for row in values)
 
 
 def test_all_candidates_are_researched_and_foreign_keys_never_reenter_model_or_tools():

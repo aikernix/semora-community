@@ -20,6 +20,12 @@ class ModelServiceError(ModelError):
     """Provider/transport failure, distinct from application configuration bugs."""
 
 
+class ModelRateLimitError(ModelServiceError):
+    def __init__(self, retry_after: str | None):
+        super().__init__('模型服务返回 HTTP 429，请等待限流窗口恢复')
+        self.retry_after = retry_after
+
+
 
 
 
@@ -174,6 +180,8 @@ class StructuredModel:
                 raise
             except httpx.HTTPStatusError as exc:
                 diagnostic.emit('agent.request.failed',f'模型服务返回 HTTP {exc.response.status_code}')
+                if exc.response.status_code == 429:
+                    raise ModelRateLimitError(exc.response.headers.get('Retry-After')) from exc
                 raise ModelServiceError(f'模型服务返回 HTTP {exc.response.status_code}；请检查服务状态、认证、额度和接口参数') from exc
             except httpx.RequestError as exc:
                 diagnostic.data['error_type']=type(exc).__name__

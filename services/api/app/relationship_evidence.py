@@ -160,8 +160,7 @@ def finalize_relationships(candidates, *, cross_source=False):
             continue
         from .relationship_profile import support
         facts = support(profile, cross_source)
-        sufficient = facts['sufficient']
-        data_path = sufficient and facts['high_coverage']
+        data_path = facts['high_coverage']
         reasons = []
         if review.get("query_outcome") not in (None, "usable") or independent.get("query_outcome") not in (None, "usable"):
             reasons.append("query_use_not_confirmed")
@@ -178,10 +177,12 @@ def finalize_relationships(candidates, *, cross_source=False):
         # the coverage gate. Uniqueness determines cardinality, not approval.
         if not profile:
             reasons.append("value_verification_missing")
-        elif not sufficient:
-            reasons.append("insufficient_distinct_samples")
-        elif not facts['high_coverage']:
+        elif join_contract and join_contract.get("guards") and profile.get("guards_applied") != join_contract["guards"]:
+            reasons.append("join_predicates_unverified")
+        elif not data_path:
             reasons.append("insufficient_value_coverage")
+        if candidate.get("cardinality") == "unknown":
+            reasons.append("cardinality_unverified")
         if not review.get("supported"):
             reasons.append("semantic_evidence_insufficient")
         if review.get("target_role") not in {"reference", "identity"}:
