@@ -195,6 +195,73 @@ def test_cross_resume_retries_only_failed_pairs_even_on_repeated_failure():
             assert {tuple(payload['comparison_pairs'][0]) for payload in model.calls} == {failed}
 
 
+def test_cross_scope_searches_both_effective_catalogs_for_only_added_tables():
+    _, cards = fixture()
+    by_name = {card['physical_table']: key for key, card in cards.items()}
+    added, retained = by_name['public.invoice'], by_name['public.orders']
+    target, hidden = by_name['crm.customer'], by_name['crm.account']
+    records = {'a':{'客户编号':{'keyword':'客户编号','items':None}},
+               'b':{'客户编号':{'keyword':'客户编号','items':[
+                   {'table_id': target, 'matches': []}, {'table_id': hidden, 'matches': []}]}}}
+    phases = []
+
+    class Model(CrossModel):
+        async def complete_json(self, system, user):
+            payload = json.loads(user)
+            phases.append(payload)
+            if 'comparison_pairs' not in payload:
+                return {'keywords': ['客户编号']}
+            return await super().complete_json(system, user)
+
+    selected = {key: cards[key] for key in (added, retained, target)}
+    engine = CrossSourceDiscovery(selected, Model(selected), {}, lambda: None,
+        left_source_id='a', right_source_id='b', keyword_records=records,
+        focus_ids={added}, keyword_focus={added})
+    relations = asyncio.run(engine.run())
+    assert [card['table_id'] for card in phases[0]['tables']] == [added]
+    assert phases[1]['comparison_pairs'] == [[added, target]]
+    assert len(phases) == 2
+    assert [(r['source_table_id'], r['target_table_id']) for r in relations] == [(added, target)]
+
+
+def test_unexpected_cross_proposal_error_keeps_siblings_and_resumes_without_model(monkeypatch):
+    _, cards = fixture()
+    records = {source: {'客户编号': {'keyword': '客户编号', 'items': None}} for source in ('a', 'b')}
+    class AllPairsModel(CrossModel):
+        async def complete_json(self, system, user):
+            payload = json.loads(user)
+            self.calls.append(payload)
+            return {'relations': [
+                {'source_table_id': left, 'target_table_id': right,
+                 'key_pairs': [{'source': 'customer_id', 'target': 'id'}], 'reason': '客户编号引用'}
+                for left, right in payload['comparison_pairs']
+            ]}
+
+    model = AllPairsModel(cards)
+    engine, state = engine_for(cards, records, model)
+    failed_pair = min(engine.recall())
+    original = CrossSourceDiscovery.validated_proposal
+    broken = True
+
+    def validate(self, raw, available):
+        if broken and tuple(sorted((raw['source_table_id'], raw['target_table_id']))) == tuple(sorted(failed_pair)):
+            raise RuntimeError('fixture unexpected proposal validation failure')
+        return original(self, raw, available)
+
+    monkeypatch.setattr(CrossSourceDiscovery, 'validated_proposal', validate)
+    found = asyncio.run(engine.run())
+    assert len(found) == 3
+    assert [item['stage'] for item in engine.incomplete_units()] == ['processing_proposals']
+    assert engine.stage_result('cross_discovery') is None
+
+    model.calls.clear()
+    broken = False
+    resumed = CrossSourceDiscovery(cards, model, state, lambda: None, repository=SimpleNamespace(dsn=''),
+        left_source_id='a', right_source_id='b', keyword_records=records)
+    assert len(asyncio.run(resumed.run())) == 4
+    assert not resumed.incomplete_units() and not model.calls
+
+
 def test_pair_budget_is_explicitly_incomplete_and_never_cached_complete(monkeypatch):
     _,cards=fixture()
     records={'a':{'客户编号':{'keyword':'客户编号','items':None}},

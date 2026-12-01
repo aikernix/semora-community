@@ -19,6 +19,7 @@ from .relationship_output_schema import output_format
 from .relationship_rules import REFERENCE_RULES
 from .relationship_organization import OrganizationMixin, validate_organization
 from .relationship_work import RelationshipWork, keyword_set, normalize_keyword
+from .relationship_failures import fatal_error, log_failure
 
 VERSION = 'keyword-discovery-v17-explicit-groups'
 KEYWORD_BATCH_TABLES = 10
@@ -112,8 +113,12 @@ def searchable_fields(card):
 
 
 class KeywordDiscovery(OrganizationMixin, Discovery):
-    def __init__(self, cards, model, checkpoint, save, progress=None, *, repository=None, tool=None, version=VERSION):
+    def __init__(self, cards, model, checkpoint, save, progress=None, *, repository=None, tool=None,
+                 version=VERSION, focus_ids=None):
         super().__init__(cards, model, checkpoint, save, progress)
+        self.focus_ids = focus_ids
+        if focus_ids is not None:
+            self.input_hash = digest([self.input_hash, sorted(focus_ids)])
         self.version = version
         self.scope = checkpoint.setdefault('keyword_pipeline', {}).setdefault(digest([self.version,self.input_hash]), {})
         self.work = RelationshipWork(repository, checkpoint.get('job_id', 'offline'),
@@ -127,13 +132,7 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
     def log_request(self,event,context,**values):
         logging.getLogger('semora.model').info(json.dumps({'event':event,**context,**values},ensure_ascii=False,default=str))
 
-    @staticmethod
-    def fatal_error(exc):
-        import psycopg
-        import socket
-        return isinstance(exc,psycopg.Error) or (
-            isinstance(exc,OSError) and not isinstance(exc,(TimeoutError,ConnectionError,socket.gaierror,socket.herror))) or (
-            isinstance(exc,ValueError) and str(exc).startswith('Unknown source dialect'))
+    fatal_error = staticmethod(fatal_error)
 
     def clear_incomplete(self,stage):
         self.scope['incomplete_units']={key:value for key,value in self.scope.get('incomplete_units',{}).items()
@@ -162,7 +161,61 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
         return record
 
     def incomplete_units(self):
-        return list(self.scope.get('incomplete_units',{}).values())
+        return [*self.scope.get('incomplete_units', {}).values(),
+                *(entry['failure'] for entry in self.scope.get('proposal_retries', {}).values())]
+
+    def defer_proposal(self, raw, exc, *, available=None, permitted=None):
+        if self.fatal_error(exc):
+            raise exc
+        table_ids = sorted({raw.get(field) for field in ('source_table_id', 'target_table_id')
+                            if isinstance(raw, dict) and isinstance(raw.get(field), str)
+                            and raw[field] in self.cards})
+        if available is not None:
+            available = {table: sorted(available[table]) for table in table_ids if table in available}
+        key = digest([raw, available, permitted])
+        failure = {'stage': 'processing_proposals', 'reason': 'relation_processing_failed',
+                   'table_ids': table_ids, 'comparison_pairs': [table_ids] if len(table_ids) == 2 else []}
+        self.scope.setdefault('proposal_retries', {})[key] = {
+            'raw': raw, 'available': available, 'permitted': permitted, 'failure': failure}
+        log_failure('processing_proposals', key, exc)
+        self.work.observe_batch('processing_proposals', key, 'failed', failure['reason'])
+        self.save()
+
+    def recover_proposals(self, proposals):
+        from pydantic import ValidationError
+        pending = self.scope.get('proposal_retries', {})
+        for key, entry in list(pending.items()):
+            relation = entry['raw']
+            available = entry['available']
+            try:
+                if available is not None:
+                    relation = self.validated_proposal(relation, available)
+                    pair = sorted((relation['source_table_id'], relation['target_table_id']))
+                    if entry['permitted'] is not None and pair not in entry['permitted']:
+                        raise DiscoveryIncomplete('unrequested_relation_pair')
+                relation = self.prepare_proposal(relation)
+                proposals[self.proposal_key(relation)] = relation
+            except (ValidationError, DiscoveryIncomplete):
+                pass
+            except Exception as exc:
+                if self.fatal_error(exc):
+                    raise
+                log_failure('processing_proposals', key, exc)
+                continue
+            del pending[key]
+            self.work.observe_batch('processing_proposals', key, 'completed')
+            self.save()
+
+    def prepare_proposal(self, relation):
+        return orient_reference(relation, self.cards)
+
+    def keep_proposals(self, relations, proposals):
+        for raw in relations:
+            try:
+                relation = self.prepare_proposal(raw)
+                proposals[self.proposal_key(relation)] = relation
+            except Exception as exc:
+                self.defer_proposal(raw, exc)
 
     def filter_keywords(self,values,tables):
         supplied=[normalize_keyword(str(value or '')) for card in tables for _,value in searchable_fields(card)]
@@ -217,7 +270,8 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
                     self.log_request('relationship.request.started',context,attempt=attempt_number,max_attempts=attempts,
                                      estimated_request_bytes=request_size(system,payload))
                     try:
-                        result = await complete(self.model,system,payload,trace_context={**context,'attempt':attempt_number})
+                        result = await complete(self.model,system,payload,trace_context={**context,'attempt':attempt_number},
+                            activity=lambda value: self.work.progress_activity(kind,key,value))
                         discarded=[]
                         keyword_discarded=[];duplicates=0
                         if contract is AgentConclusion:
@@ -272,6 +326,8 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
                                if contract is KeywordOutput else {}))
                         return result
                     except Exception as exc:
+                        if self.fatal_error(exc):
+                            raise
                         from pydantic import ValidationError
                         diagnostic={'phase':kind,'attempt':attempt+1,'error_type':type(exc).__name__,
                                     'error_code':'invalid_output_contract' if isinstance(exc,ValidationError) else str(exc)[:1000],
@@ -303,6 +359,8 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
         a,b = r.source_table_id,r.target_table_id
         if a not in available or b not in available:
             raise DiscoveryIncomplete('unknown_relation_table',details={'source_table_id':a,'target_table_id':b})
+        if self.focus_ids is not None and a not in self.focus_ids and b not in self.focus_ids:
+            raise DiscoveryIncomplete('unrequested_relation_pair')
         if (len({p.source for p in r.key_pairs})!=len(r.key_pairs)
                 or len({p.target for p in r.key_pairs})!=len(r.key_pairs)):
             raise DiscoveryIncomplete('duplicate_relation_field',details={'source_table_id':a,'target_table_id':b})
@@ -362,6 +420,9 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
                     'target_table_id':raw.get('target_table_id') if isinstance(raw,dict) else None,
                     'validation':[{'path':list(e['loc']),'type':e['type']} for e in exc.errors()]
                         if isinstance(exc,ValidationError) else []})
+            except Exception as exc:
+                self.defer_proposal(raw, exc, available=available,
+                                    permitted=[list(pair) for pair in sorted(permitted)] if permitted is not None else None)
         return {'relations':valid},discarded
 
     def validate_proposals(self, relations, visible=None):
@@ -383,13 +444,19 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
         async def worker():
             while not queue.empty() and not fatal.is_set():
                 i,v=queue.get_nowait()
+                key=digest([stage,v])
+                self.work.observe_batch(stage,key,'running')
                 try:
                     results[i]=await operation(v)
                 except asyncio.CancelledError:raise
                 except Exception as exc:
+                    code = str(exc) if isinstance(exc, DiscoveryIncomplete) else type(exc).__name__
+                    self.work.observe_batch(stage,key,'failed',code if code.isidentifier() else type(exc).__name__)
                     if self.fatal_error(exc):fatal.set();raise
                     self.mark_incomplete(stage,v,exc)
                     self.state['stage_failed']+=1
+                else:
+                    self.work.observe_batch(stage,key,'completed')
                 self.state['stage_done']+=1; self.save()
                 if self.progress: await self.progress(stage,self.state['stage_done'],len(values))
         outcomes=await asyncio.gather(*(worker() for _ in range(min(model_concurrency(), len(values)))),return_exceptions=True)
@@ -400,6 +467,8 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
     def keyword_batches(self):
         batch=[]
         for c in sorted(self.cards.values(),key=lambda c:c['table_id']):
+            if self.focus_ids is not None and c['table_id'] not in self.focus_ids:
+                continue
             # Reuse field-safe fragmentation for exceptionally wide tables.
             try:fragments=self.fragments(c)
             except DiscoveryIncomplete as exc:
@@ -464,7 +533,8 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
         if completed is not None:self.work.retry_completed('stage',digest('retrieval'))
         prior = list((completed or {}).get('counts', {}))
         pending_expansion = self.scope.get('pending_expansion_keywords', [])
-        results = [result for keyword in keyword_set([*self.work.keywords(), *prior, *pending_expansion])
+        keywords = keyword_set([*self.work.keywords(), *prior, *pending_expansion])
+        results = [result for keyword in sorted(keywords, key=normalize_keyword)
                    if (result := self.retrieve_scoped(keyword)) is not None]
         expanded = [r['keyword'] for r in results if r['keyword'] in pending_expansion and r['total'] >= 2]
         self.commit_expansion(expanded)
@@ -634,7 +704,8 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
                 'phase':'agent_conclusion','keywords':keywords,'submitted_count':len(context['relations']),
                 'progress':{'remaining':self.agent_remaining(ids,context)},
                 'recent_results':context['history'],
-                'validation_error':context.get('conclusion_error','')})
+                'validation_error':context.get('conclusion_error',''),
+                **self.agent_scope(ids)})
             context['step']+=1;self.save()
             try:
                 result=await self.request('agent_conclusion',CONCLUSION_SYSTEM,payload,AgentConclusion,attempts=1)
@@ -645,6 +716,9 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
                     try:r=self.validated_proposal(raw,visible)
                     except (ValueError,DiscoveryIncomplete,KeyError):
                         result['gaps'].append('关系提议超出当前已提供的组范围，已隔离')
+                        continue
+                    except Exception as exc:
+                        self.defer_proposal(raw, exc, available=visible)
                         continue
                     relations.append(r)
                 for r in relations:context['relations'].setdefault(self.proposal_key(r),r)
@@ -680,6 +754,12 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
                 'unchecked_table_ids':[t for t in ids if t not in set(context['checked'])][:20],
                 'unchecked_count':len(set(ids)-set(context['checked']))}
 
+    def agent_scope(self, ids):
+        if self.focus_ids is None:
+            return {}
+        return {'relationship_scope': {'focus_table_ids': sorted(self.focus_ids.intersection(ids)),
+                'rule': '仅分析至少一端为重点表的关联。'}}
+
     async def agent(self,ids,keywords):
         maximum=max(1,min(8,int(os.getenv('RELATIONSHIP_AGENT_MAX_STEPS','8'))))
         group_key=digest(ids); context=self.scope.setdefault('agents',{}).setdefault(group_key,
@@ -704,7 +784,8 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
                      'remaining_steps':maximum-context['step'],
                      'progress':{'seen_count':len(context['seen']),'checked_count':len(context['checked']),
                          'gaps':context['gaps'],'remaining':self.agent_remaining(ids,context)},
-                     'submitted_count':len(context['relations']), 'recent_results':context['history'][-3:]}
+                     'submitted_count':len(context['relations']), 'recent_results':context['history'][-3:],
+                     **self.agent_scope(ids)}
             if context.get('recovery'):payload['recovery']=context['recovery']
             payload=self.fit_agent_payload(AGENT_SYSTEM,payload)
             context['last_request_key']=digest([self.version,AGENT_SYSTEM,payload])
@@ -804,6 +885,10 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
             if not self.tool: raise DiscoveryIncomplete('agent_evidence_tool_unavailable')
             if tool=='profile':
                 self.validate_proposals([args['relation']])
+                relation = args['relation']
+                if self.focus_ids is not None and not self.focus_ids.intersection(
+                        (relation['source_table_id'], relation['target_table_id'])):
+                    return {'error': 'unrequested_relation_pair'}
             elif args['table_id'] not in self.cards: raise ValueError('unknown_table')
             key=self.profile_key(args['relation']) if tool=='profile' else digest(args['table_id'])
             result=await self.evidence(tool,key,args)
@@ -823,6 +908,9 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
                     saved+=1
                 except (DiscoveryIncomplete,KeyError,TypeError,ValueError) as exc:
                     rejected.append({'index':index,'relation':raw,'error':str(exc)[:500]})
+                except Exception as exc:
+                    self.defer_proposal(raw, exc, available=available)
+                    rejected.append({'index': index, 'error': 'relation_processing_failed'})
             if rejected:
                 context.setdefault('discarded_relations',[]).extend(rejected)
             return {'saved':saved,'rejected':rejected,'total':len(context['relations'])}
@@ -869,12 +957,14 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
         if completed is not None and completed.get('complete',True) and not self.incomplete_units(): return completed['proposals']
         self.clear_incomplete('comparison_inputs');self.clear_incomplete('keyword_expansion')
         proposals=self.scope.setdefault('proposals',{})
+        self.recover_proposals(proposals)
         done=self.scope.setdefault('completed_pairs',[])
         analyzed=set(self.scope.get('analyzed_groups',[]))
         failed_this_run=set()
         for wave in range(3):
             arranged=await self.arranged_groups()
-            groups={ids:words for ids,words in arranged.items() if digest(ids) not in analyzed|failed_this_run}
+            groups={ids:words for ids,words in arranged.items() if digest(ids) not in analyzed|failed_this_run
+                    and (self.focus_ids is None or self.focus_ids.intersection(ids))}
             if not groups: break
             self.scope['group_count']=len(analyzed)+len(groups)
             threshold=max(1,int(os.getenv('RELATIONSHIP_AGENT_GROUP_THRESHOLD','40')))
@@ -882,16 +972,23 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
             large=[(ids,words) for ids,words in groups.items() if len(ids)>threshold]
             tasks=[];covered={tuple(p) for p in done}
             for ids,words in list(small.items()):
-                payload={'phase':'compare','tables':[comparison_card(self.cards[t]) for t in ids]}
-                if request_size(COMPARE_SYSTEM,payload)>REQUEST_LIMIT-6000:
-                    large.append((ids,words));del small[ids]
-                    continue
-                tasks.extend(self.comparison_tasks({ids:words},covered))
+                try:
+                    payload={'phase':'compare','tables':[comparison_card(self.cards[t]) for t in ids]}
+                    if request_size(COMPARE_SYSTEM,payload)>REQUEST_LIMIT-6000:
+                        large.append((ids,words));del small[ids]
+                        continue
+                    tasks.extend(self.comparison_tasks({ids:words},covered,focus_ids=self.focus_ids))
+                except Exception as exc:
+                    if self.fatal_error(exc):
+                        raise
+                    self.mark_incomplete('comparison_inputs', ids, exc)
+                    log_failure('comparison_inputs', digest(ids), exc)
+                    failed_this_run.add(digest(ids))
             self.scope.setdefault('group_routes',{}).update({digest(ids):'comparison' for ids in small})
             self.scope['group_routes'].update({digest(ids):'agent' for ids,_ in large})
             async def compare(payload):
                 result=await self.request('compare',COMPARE_SYSTEM,payload,ProposalOutput)
-                for r in result['relations']: proposals[self.proposal_key(r)]=r
+                self.keep_proposals(result['relations'], proposals)
                 if not payload.get('partial_evidence'): done.extend(payload['comparison_pairs'])
                 self.save(); return result
             await self.parallel_work(tasks,'comparing',compare)
@@ -903,18 +1000,20 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
                     if self.fatal_error(exc):raise
                     context=self.scope.get('agents',{}).get(digest(group[0]),{})
                     context['resume_needed']=True
-                    for r in context.get('relations',{}).values():proposals[self.proposal_key(r)]=r
+                    self.keep_proposals(context.get('relations',{}).values(), proposals)
                     failed_this_run.add(digest(group[0]));self.save()
                     raise
-                for r in result: proposals[self.proposal_key(r)]=r
+                self.keep_proposals(result, proposals)
                 self.save(); return result
             await self.parallel_work(large,'analyzing_large_groups',autonomous)
             analyzed.update(digest(ids) for ids in groups if digest(ids) not in failed_this_run)
             self.scope['analyzed_groups']=sorted(analyzed); self.save()
-        remaining=[list(ids) for ids in await self.arranged_groups() if digest(ids) not in analyzed|failed_this_run]
+        remaining=[list(ids) for ids in await self.arranged_groups() if digest(ids) not in analyzed|failed_this_run
+                   and (self.focus_ids is None or self.focus_ids.intersection(ids))]
         if remaining:self.mark_incomplete('keyword_expansion',remaining,DiscoveryIncomplete('keyword_expansion_budget_exhausted'))
-        normalized=[orient_reference(r,self.cards) for r in proposals.values()]
-        result=expand_family_leads(normalized,self.cards)
+        result=expand_family_leads(list(proposals.values()),self.cards)
+        if self.focus_ids is not None:
+            result = [r for r in result if self.focus_ids.intersection((r['source_table_id'], r['target_table_id']))]
         for r in result:
             profile=self.scope.get('profiles',{}).get(self.profile_key(r))
             if profile is not None: r['profile_statistics']=profile

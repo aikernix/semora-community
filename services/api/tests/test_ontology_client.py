@@ -74,10 +74,12 @@ def test_publication_status_distinguishes_draft_from_query_snapshot(monkeypatch)
     from app.main import app, ontology_service
     from semora_contracts import OntologySnapshotRef
 
-    async def draft(domain):
+    async def draft(domain, *, effective=False):
+        assert effective
         return {"version": "0.2.0", "objects": [{}] * 107, "relations": [{}] * 201, "metrics": []}
 
-    async def snapshot(domain):
+    async def snapshot(domain, *, effective=False):
+        assert effective
         return OntologySnapshotRef(
             domain=domain, version="0.1.0", content_hash="old", artifact_version="1"
         ), {"objects": [{}] * 3, "relations": [], "metrics": []}
@@ -91,14 +93,41 @@ def test_publication_status_distinguishes_draft_from_query_snapshot(monkeypatch)
     assert response.json()["published_version"] == "0.1.0"
 
 
+def test_editing_effective_domain_keeps_definitions_from_a_fully_hidden_source(monkeypatch):
+    import asyncio
+    from app import database_routes, main
+    from app.datasource_modeling import ModelingRepository
+
+    repo = ModelingRepository(dsn='')
+    repo.set_relationship_scope('hidden', ['selected_other_table'])
+    monkeypatch.setattr(database_routes.modeling_service, 'repository', repo)
+    visible = {'name': 'visible', 'dataSourceId': 'other'}
+    hidden = {'name': 'hidden', 'dataSourceId': 'hidden'}
+    edge = {'name': 'stored_edge', 'from': 'visible', 'to': 'hidden'}
+
+    async def configuration(domain, *, effective=False):
+        assert domain == 'example'
+        if effective:
+            return {'objects': [visible], 'relations': []}
+        return {'objects': [visible, hidden], 'relations': [edge]}
+
+    monkeypatch.setattr(main.ontology_service, 'get_configuration', configuration)
+    updated = asyncio.run(main.retain_out_of_scope_definitions(
+        'example', {'objects': [{**visible, 'label': 'updated'}], 'relations': []}))
+    assert updated['objects'] == [{**visible, 'label': 'updated'}, hidden]
+    assert updated['relations'] == [edge]
+
+
 def test_publication_status_reports_unpublished_domain(monkeypatch):
     from fastapi.testclient import TestClient
     from app.main import app, ontology_service
 
-    async def draft(domain):
+    async def draft(domain, *, effective=False):
+        assert effective
         return {"version": "1", "objects": [{}], "relations": [], "metrics": []}
 
-    async def snapshot(domain):
+    async def snapshot(domain, *, effective=False):
+        assert effective
         raise OntologyCoreError("not published", 404)
 
     monkeypatch.setattr(ontology_service, "get_draft", draft)

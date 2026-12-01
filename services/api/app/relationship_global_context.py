@@ -2,11 +2,11 @@
 from collections import defaultdict
 
 
-def attach_context(candidates):
+def attach_context(candidates, known=()):
     endpoints = defaultdict(list)
     def endpoint(c, side):
         return (c[side + '_datasource_id'], c[side + '_table_id'], tuple(c[side + '_columns']))
-    for c in candidates:
+    for c in (*candidates, *known):
         for side in ('source', 'target'):
             endpoints[endpoint(c, side)].append(c)
     def describe(c):

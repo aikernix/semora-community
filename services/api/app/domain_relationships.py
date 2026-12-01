@@ -66,6 +66,11 @@ def manual_record(relation,configuration,domain,service,identifier=None):
     if not cross_relation(relation,objects):raise HTTPException(422,'本体工作室只维护跨数据库关系')
     if relation.get('cardinality') not in KNOWN_CARDINALITIES:raise HTTPException(422,'请先选择明确的关联基数')
     source,target=objects[relation['from']],objects[relation['to']]
+    scopes = service.repository.relationship_scopes([source['dataSourceId'], target['dataSourceId']])
+    if any(obj['dataSourceId'] in scopes
+           and (obj.get('metadata', {}).get('sourceTableId') or obj.get('table')) not in scopes[obj['dataSourceId']]
+           for obj in (source, target)):
+        raise HTTPException(422,'关联关系须使用选表范围内的数据表')
     maps={side:{p['name']:p.get('column') or p['name'] for p in obj.get('properties',[])}
           for side,obj in [('source',source),('target',target)]}
     aliases={relation['from']:'source',relation['to']:'target'}

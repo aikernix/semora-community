@@ -213,6 +213,10 @@ func (s *Store) listDrafts(ctx context.Context) ([]DraftSummary, error) {
 		if err != nil {
 			return nil, err
 		}
+		ontology, err = scopeOntology(ctx, s.db, ontology)
+		if err != nil {
+			return nil, err
+		}
 		status := "configured"
 		if len(ontology.Objects) == 0 {
 			status = "unconfigured"

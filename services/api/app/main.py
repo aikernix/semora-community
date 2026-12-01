@@ -712,9 +712,42 @@ async def ontology_configurations():
 @app.get("/api/v1/ontology/configurations/{domain}")
 async def ontology_configuration(domain: str):
     try:
-        return await ontology_service.get_configuration(domain)
+        return await ontology_service.get_configuration(domain, effective=True)
     except OntologyCoreError as exc:
         raise_ontology_error(exc)
+
+
+async def retain_out_of_scope_definitions(domain, body):
+    from .database_routes import modeling_service
+
+    if not isinstance(body, dict):
+        return body
+    try:
+        original = await ontology_service.get_configuration(domain)
+    except OntologyCoreError as exc:
+        if exc.status_code != 404:
+            raise
+        return body
+    sources = {obj.get('dataSourceId') or original.get('dataSourceId') for obj in original.get('objects') or []}
+    sources.update(ref.get('dataSourceId') for ref in original.get('sourcePackageRefs') or [])
+    if not modeling_service.repository.relationship_scopes(sources - {None, ''}):
+        return body
+    effective = await ontology_service.get_configuration(domain, effective=True)
+    result = dict(body)
+    for key in ('objects', 'relations', 'metrics', 'defaultFilters'):
+        field = 'field' if key == 'defaultFilters' else 'name'
+        names = {entry[field] for entry in effective.get(key) or []}
+        supplied = result.get(key) or []
+        names.update(entry[field] for entry in supplied)
+        result[key] = [*supplied, *(entry for entry in original.get(key) or [] if entry[field] not in names)]
+    for key in ('scopeField', 'timeField'):
+        if original.get(key) and not result.get(key) and not effective.get(key):
+            result[key] = original[key]
+    hidden_scopes = {key: value for key, value in (original.get('sourceScopes') or {}).items()
+                     if key not in (effective.get('sourceScopes') or {})}
+    if hidden_scopes:
+        result['sourceScopes'] = {**hidden_scopes, **(result.get('sourceScopes') or {})}
+    return result
 
 
 @app.put("/api/v1/ontology/configurations/{domain}")
@@ -730,7 +763,7 @@ async def save_ontology_configuration(domain: str, body: dict):
         if source.status != "healthy" or source.access != "read_only":
             raise HTTPException(422, f"请先完成数据源连接测试：{source.name}")
     try:
-        return await ontology_service.save_configuration(domain, body)
+        return await ontology_service.save_configuration(domain, await retain_out_of_scope_definitions(domain, body))
     except OntologyCoreError as exc:
         raise_ontology_error(exc)
 
@@ -738,9 +771,9 @@ async def save_ontology_configuration(domain: str, body: dict):
 @app.get('/api/v1/ontology/publication-status')
 async def ontology_publication_status(domain: str) -> dict:
     try:
-        draft = await ontology_service.get_draft(domain)
+        draft = await ontology_service.get_draft(domain, effective=True)
         try:
-            reference, model = await ontology_service.latest_snapshot_bundle(domain)
+            reference, model = await ontology_service.latest_snapshot_bundle(domain, effective=True)
         except OntologyCoreError as exc:
             if exc.status_code != 404:
                 raise
@@ -758,7 +791,7 @@ async def ontology_publication_status(domain: str) -> dict:
 @app.get("/api/v1/ontology/drafts/{domain}")
 async def ontology_draft(domain: str) -> dict:
     try:
-        return await ontology_service.get_draft(domain)
+        return await ontology_service.get_draft(domain, effective=True)
     except OntologyCoreError as exc:
         raise_ontology_error(exc)
 
@@ -766,7 +799,7 @@ async def ontology_draft(domain: str) -> dict:
 @app.put("/api/v1/ontology/drafts/{domain}")
 async def save_ontology_draft(domain: str, request: Request) -> dict:
     try:
-        return await ontology_service.save_draft(domain, await request.json())
+        return await ontology_service.save_draft(domain, await retain_out_of_scope_definitions(domain, await request.json()))
     except OntologyCoreError as exc:
         raise_ontology_error(exc)
 

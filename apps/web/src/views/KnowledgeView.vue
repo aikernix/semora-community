@@ -125,7 +125,15 @@ async function configureKnowledge(test=false){
   }catch(reason:any){configMessage.value=reason.response?.data?.detail||'连接配置操作失败'}
   finally{configBusy.value=false}
 }
-function openWeKnora(){if(status.value.instance_url)window.open(`${status.value.instance_url}/platform/knowledge-bases`,'_blank','noopener')}
+const weknoraConsoleUrl = computed(() => {
+  const bundledConsolePath = import.meta.env.VITE_WEKNORA_CONSOLE_PATH
+  if (bundledConsolePath) return bundledConsolePath
+  const instanceUrl = status.value.instance_url
+  return instanceUrl ? `${instanceUrl}/platform/knowledge-bases` : ''
+})
+function openWeKnora() {
+  if (weknoraConsoleUrl.value) window.open(weknoraConsoleUrl.value, '_blank', 'noopener')
+}
 onMounted(load)
 onUnmounted(()=>{loadVersion++;closeTest()})
 </script>
@@ -155,7 +163,7 @@ onUnmounted(()=>{loadVersion++;closeTest()})
         <div class="header-actions">
           <button type="button" class="provider-link" :disabled="anySaving" @click="openConfig">连接配置</button>
           <a class="provider-link" href="https://github.com/Tencent/WeKnora" target="_blank" rel="noopener noreferrer">GitHub 仓库 <JumpIcon aria-hidden="true" /></a>
-          <t-button v-if="status.instance_url" theme="primary" @click="openWeKnora">打开 WeKnora <template #suffix><JumpIcon aria-hidden="true" /></template></t-button>
+          <t-button v-if="weknoraConsoleUrl" theme="primary" @click="openWeKnora">打开 WeKnora <template #suffix><JumpIcon aria-hidden="true" /></template></t-button>
         </div>
       </div>
     </section>

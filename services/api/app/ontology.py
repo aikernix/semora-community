@@ -48,8 +48,9 @@ class OntologyCoreClient:
     async def list_drafts(self) -> list[dict[str, Any]]:
         return await self._request("GET", "/api/v1/ontology/drafts")
 
-    async def get_draft(self, domain: str) -> dict[str, Any]:
-        return self._normalize_collections(await self._request("GET", f"/api/v1/ontology/drafts/{domain}"))
+    async def get_draft(self, domain: str, *, effective=False) -> dict[str, Any]:
+        params = {"effective": "true"} if effective else None
+        return self._normalize_collections(await self._request("GET", f"/api/v1/ontology/drafts/{domain}", params=params))
 
     @staticmethod
     def _normalize_collections(value: dict[str, Any]) -> dict[str, Any]:
@@ -75,9 +76,11 @@ class OntologyCoreClient:
     async def delete_datasource(self, source_id: str) -> dict[str, bool]:
         return await self._request("DELETE", f"/internal/v1/datasources/{source_id}")
 
-    async def get_configuration(self, domain: str) -> dict[str, Any]:
+    async def get_configuration(self, domain: str, *, effective=False) -> dict[str, Any]:
         from .relation_output import clean_relations
-        return clean_relations(self._normalize_collections(await self._request("GET", f"/api/v1/ontology/configurations/{domain}")))
+        params = {"effective": "true"} if effective else None
+        return clean_relations(self._normalize_collections(await self._request(
+            "GET", f"/api/v1/ontology/configurations/{domain}", params=params)))
 
     async def save_configuration(self, domain: str, value: dict[str, Any]) -> dict[str, Any]:
         return await self._request("PUT", f"/api/v1/ontology/configurations/{domain}", json=value)
@@ -102,11 +105,14 @@ class OntologyCoreClient:
         reference, _ = await self.latest_snapshot_bundle(domain)
         return reference
 
-    async def latest_snapshot_bundle(self, domain: str) -> tuple[OntologySnapshotRef, dict[str, Any]]:
+    async def latest_snapshot_bundle(self, domain: str, *, effective=False) -> tuple[OntologySnapshotRef, dict[str, Any]]:
         if not domain:
             raise OntologyCoreError('请先选择业务域，不能读取未指定业务域的本体')
         try:
-            value = await self._request("GET", "/api/v1/ontology/snapshots/latest", params={"domain": domain})
+            params = {"domain": domain}
+            if not effective:
+                params["full"] = "true"
+            value = await self._request("GET", "/api/v1/ontology/snapshots/latest", params=params)
         except OntologyCoreError as exc:
             if exc.status_code == 404:
                 raise OntologyCoreError('该业务域尚未配置可用本体，请先添加对象和关系并保存', 404) from exc

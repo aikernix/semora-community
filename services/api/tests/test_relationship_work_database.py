@@ -60,3 +60,34 @@ def test_concurrent_keyword_commits_and_database_stage_markers(monkeypatch):
     from_database=KeywordDiscovery(cards,None,{'job_id':job},lambda:None,repository=repo)
     assert asyncio.run(from_database.organize())==organized
     assert from_database.stage_result('organization')['metrics']['output_groups']==1
+
+
+def test_progress_projection_tracks_batch_activity_and_terminal_failures():
+    from app.relationship_progress import relationship_progress
+    dsn = os.getenv('RELATIONSHIP_TEST_DATABASE_URL')
+    if not dsn:
+        pytest.skip('requires disposable PostgreSQL')
+    connect = lambda: psycopg.connect(dsn, autocommit=True)
+    job_id = 'progress_' + uuid4().hex
+    with connect() as connection:
+        connection.execute('CREATE SCHEMA IF NOT EXISTS semora_meta')
+        connection.execute('CREATE TABLE IF NOT EXISTS semora_meta.datasource_onboarding_jobs(id varchar(64) PRIMARY KEY,status text,completed_at timestamptz)')
+        migration = Path(__file__).resolve().parents[3] / 'deploy/postgres/migrations/016-relationship-keyword-work.sql'
+        connection.execute(migration.read_text().replace(':"api_role"', 'postgres'))
+        connection.execute("INSERT INTO semora_meta.datasource_onboarding_jobs(id,status) VALUES(%s,'running')",(job_id,))
+    repo = SimpleNamespace(dsn=dsn, _connect=connect)
+    job = {'id':job_id, 'status':'profiling', 'phase':'profiling', 'progress':55, 'details':{'analysis_input_hash':'test'}}
+    work = RelationshipWork(repo, job_id, 'test', {}, lambda: None)
+    work.observe_batch('comparing_cross_source', 'batch1', 'running')
+    work.claim('cross_compare', 'model1')
+    work.progress_activity('cross_compare', 'model1', 'rate_limit_retry')
+    active = relationship_progress(repo, job)
+    assert active['phase'] == 'comparing_cross_source'
+    assert active['stages'][-1]['tasks'][-1]['activity'] == 'rate_limit_retry'
+    work.observe_batch('comparing_cross_source', 'batch1', 'failed', 'TimeoutError')
+    work.fail('cross_compare', 'model1', 'TimeoutError', details={'private': 'sensitive'})
+    job.update(status='completed_with_pending', phase='incomplete', progress=100)
+    ended = relationship_progress(repo, job)
+    assert ended['stages'][0]['status'] == 'partial'
+    assert ended['stages'][0]['tasks'][0]['reason'] == '等待超时'
+    assert 'sensitive' not in str(ended)

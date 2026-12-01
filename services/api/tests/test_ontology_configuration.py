@@ -12,6 +12,9 @@ def test_configuration_routes_save_effective_and_validate_sources(monkeypatch):
             calls.append(("create", domain, name))
             return {"domain": domain, "name": name, "objects": []}
 
+        async def get_configuration(self, domain, *, effective=False):
+            return {"domain": domain, "objects": []}
+
         async def save_configuration(self, domain, value):
             calls.append(("save", domain, value))
             return value

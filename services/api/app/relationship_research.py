@@ -102,7 +102,8 @@ def normalize_research_response(response):
     decisions=[]
     for value in response['decisions']:
         if isinstance(value,dict) and value.get('outcome')=='needs_evidence' and value.get('reason') in (None,''):
-            reasons=[gap.get('reason') if isinstance(gap,dict) else gap for gap in value.get('gaps',[]) or []]
+            gaps = value.get('gaps')
+            reasons=[gap.get('reason') if isinstance(gap,dict) else gap for gap in (gaps if isinstance(gaps, list) else [])]
             reason=next((r.strip() for r in reasons if isinstance(r,str) and r.strip()),'')
             if reason:
                 value={**value,'reason':reason}
@@ -190,6 +191,6 @@ def decision(value, *, strict=False):
             "additional_predicates": value.get("additional_predicates", [])}
 
 
-async def research(candidates, packet_for, fetch, model, persist, progress):
+async def research(candidates, packet_for, fetch, model, persist, progress, *, observe=None, stage='researching'):
     from .relationship_research_loop import run
-    await run(candidates, packet_for, fetch, model, persist, progress)
+    await run(candidates, packet_for, fetch, model, persist, progress, observe=observe, stage=stage)

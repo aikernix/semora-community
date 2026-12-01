@@ -47,7 +47,7 @@ def request_fits(system, payload):
     return request_size(system, payload) <= REQUEST_LIMIT
 
 
-async def complete(model, system, payload, *, trace_context=None):
+async def complete(model, system, payload, *, trace_context=None, activity=None):
     estimated = request_size(system, payload)
     if estimated > REQUEST_LIMIT:
         raise ValueError(f"relationship_request_exceeds_{REQUEST_LIMIT}_bytes")
@@ -65,7 +65,11 @@ async def complete(model, system, payload, *, trace_context=None):
             raise ValueError("RELATIONSHIP_NO_DELIVERY_SECONDS must be positive")
         for attempt in range(2):
             try:
+                if activity:
+                    activity('model_slot')
                 async with model_capacity().slot():
+                    if activity:
+                        activity('model_response')
                     with delivery_budget(seconds, f"关联分析模型在{seconds:g}秒内未交付结果，本次任务已停止；已完成批次和检查点已保留，原生效关系不变。"):
                         with json_model_options(os.getenv("RELATIONSHIP_RESPONSE_FORMAT", "json_object"), os.getenv("RELATIONSHIP_THINKING_MODE", "inherit")):
                             result = await model.complete_json(system, encoded(payload))
@@ -75,6 +79,8 @@ async def complete(model, system, payload, *, trace_context=None):
                     raise
                 delay = retry_after_seconds(exc.retry_after)
                 logger.info(encoded({**metrics, "event": "relationship.model.rate_limit_retry", "delay_seconds": delay}))
+                if activity:
+                    activity('rate_limit_retry')
                 await sleep(delay)
     except Exception as exc:
         logger.info(encoded({**metrics, "event": "relationship.model.failed", "error_type": type(exc).__name__}))

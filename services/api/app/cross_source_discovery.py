@@ -4,15 +4,16 @@ from __future__ import annotations
 import os
 
 from .relationship_context import request_size, REQUEST_LIMIT
-from .relationship_contracts import ProposalOutput, prompt_schema
+from .relationship_contracts import KeywordOutput, ProposalOutput, prompt_schema
 from .relationship_discovery import DiscoveryIncomplete
 from .relationship_inputs import digest
+from .relationship_failures import log_failure
 from .relationship_keywords import (
     VERSION as KEYWORD_VERSION,
+    KEYWORD_SYSTEM,
     KeywordDiscovery,
     searchable_fields,
 )
-from .relationship_normalization import orient_reference
 from .relationship_output_schema import output_format
 from .relationship_rules import REFERENCE_RULES
 from .relationship_work import normalize_keyword
@@ -35,7 +36,7 @@ guards仅在需要附加等值条件时返回，格式为[{side,field,operator,v
 """ + REFERENCE_RULES + output_format(prompt_schema(ProposalOutput))
 
 
-def load_stored_keyword_records(repository, source_id, cards):
+def load_stored_keyword_records(repository, source_id, cards, *, schema_hash=None):
     """Restore all raw extracted words and their saved hits for the current source schema.
 
     No source database or model is touched. The active single-source keyword table is
@@ -45,12 +46,14 @@ def load_stored_keyword_records(repository, source_id, cards):
         return {}
     input_hash = digest([KEYWORD_VERSION, digest(cards)])
     with repository._connect() as connection:
+        compatible = "" if schema_hash is None else " OR (j.kind='onboarding' AND j.details->>'schema_hash'=%s)"
+        params = (source_id, input_hash) if schema_hash is None else (source_id, input_hash, schema_hash)
         rows = connection.execute('''SELECT w.kind,w.payload,w.updated_at
             FROM semora_meta.relationship_analysis_work w
             JOIN semora_meta.datasource_onboarding_jobs j ON j.id=w.job_id
-            WHERE j.datasource_id=%s AND w.input_hash=%s AND w.status='completed'
+            WHERE j.datasource_id=%s AND (w.input_hash=%s''' + compatible + ''') AND w.status='completed'
               AND w.kind IN ('keywords','retrieval')
-            ORDER BY w.updated_at DESC''', (source_id, input_hash)).fetchall()
+            ORDER BY w.updated_at DESC''', params).fetchall()
     records = {}
     retrieved = set()
     for kind, payload, _ in rows:
@@ -66,15 +69,17 @@ def load_stored_keyword_records(repository, source_id, cards):
             continue
         retrieved.add(normalized)
         record = records.setdefault(normalized, {'keyword': keyword, 'items': None})
-        record['items'] = payload.get('items', [])
+        if schema_hash is None:
+            record['items'] = payload.get('items', [])
     return records
 
 
 class CrossSourceDiscovery(KeywordDiscovery):
     def __init__(self, cards, model, checkpoint, save, progress=None, *, repository=None,
-                 tool=None, left_source_id, right_source_id, keyword_records=None):
+                 tool=None, left_source_id, right_source_id, keyword_records=None, focus_ids=None,
+                 source_schema_hashes=None, keyword_focus=()):
         super().__init__(cards, model, checkpoint, save, progress, repository=repository,
-                         tool=tool, version=VERSION)
+                         tool=tool, version=VERSION, focus_ids=focus_ids)
         if left_source_id == right_source_id:
             raise ValueError('cross_source_requires_distinct_sources')
         self.left_source_id = left_source_id
@@ -87,9 +92,11 @@ class CrossSourceDiscovery(KeywordDiscovery):
         if any(not values for values in self.cards_by_source.values()):
             raise ValueError('cross_source_tables_missing')
         self.keyword_records = keyword_records if keyword_records is not None else {
-            source: load_stored_keyword_records(repository, source, self.cards_by_source[source])
+            source: load_stored_keyword_records(repository, source, self.cards_by_source[source],
+                schema_hash=(source_schema_hashes or {}).get(source))
             for source in self.source_ids
         }
+        self.keyword_focus = set(keyword_focus)
         self.pair_evidence = {}
         self.summary = {}
 
@@ -102,6 +109,9 @@ class CrossSourceDiscovery(KeywordDiscovery):
         if {left, right} != set(self.source_ids):
             raise DiscoveryIncomplete('unexpected_cross_source_pair')
         return relation
+
+    def prepare_proposal(self, relation):
+        return super().prepare_proposal(self.attach_keyword_evidence(relation))
 
     def retrieve_side(self, source_id, keyword):
         normalized = normalize_keyword(keyword)
@@ -161,6 +171,8 @@ class CrossSourceDiscovery(KeywordDiscovery):
             right_items = {item['table_id']: item for item in right['items']}
             for left_id in sorted(left_items):
                 for right_id in sorted(right_items):
+                    if self.focus_ids is not None and not self.focus_ids.intersection((left_id, right_id)):
+                        continue
                     pair = (left_id, right_id)
                     if pair not in self.pair_evidence and len(self.pair_evidence)>=max_pairs:
                         budget_exceeded=True
@@ -206,45 +218,49 @@ class CrossSourceDiscovery(KeywordDiscovery):
             return
         try:
             bases = list(super().regions(pairs))
-        except DiscoveryIncomplete as exc:
+        except Exception as exc:
+            if self.fatal_error(exc):
+                raise
             if len(pairs) > 1:
                 middle = len(pairs) // 2
                 yield from self.cross_regions(pairs[:middle])
                 yield from self.cross_regions(pairs[middle:])
             else:
-                self.scope.setdefault('cross_failed_batches', []).append({
-                    'comparison_pairs': [list(pairs[0])], 'error_type': str(exc)})
-                self.save()
+                self.mark_incomplete('comparison_inputs', {'comparison_pairs': [list(pairs[0])]}, exc)
+                log_failure('comparison_inputs', pairs[0], exc)
             return
         for base in bases:
-            tables = base['tables']
-            left_tables = [card for card in tables if card['datasource_id'] == self.left_source_id]
-            right_tables = [card for card in tables if card['datasource_id'] == self.right_source_id]
-            evidence = []
-            for pair in base['comparison_pairs']:
-                item = self.pair_evidence[tuple(pair)]
-                evidence.append({'source_table_id': pair[0], 'target_table_id': pair[1],
-                    'keywords': sorted({hit['keyword'] for hit in item['hits']})})
-            payload = {
-                'phase': 'cross_source_compare',
-                'source_a': {'datasource_id': self.left_source_id, 'tables': left_tables},
-                'source_b': {'datasource_id': self.right_source_id, 'tables': right_tables},
-                'comparison_pairs': base['comparison_pairs'],
-                'shared_keyword_evidence': evidence,
-            }
-            if base.get('partial_evidence'):
-                payload['partial_evidence'] = True
-            if request_size(CROSS_COMPARE_SYSTEM, payload) > REQUEST_LIMIT:
+            try:
+                tables = base['tables']
+                left_tables = [card for card in tables if card['datasource_id'] == self.left_source_id]
+                right_tables = [card for card in tables if card['datasource_id'] == self.right_source_id]
+                evidence = []
+                for pair in base['comparison_pairs']:
+                    item = self.pair_evidence[tuple(pair)]
+                    evidence.append({'source_table_id': pair[0], 'target_table_id': pair[1],
+                        'keywords': sorted({hit['keyword'] for hit in item['hits']})})
+                payload = {
+                    'phase': 'cross_source_compare',
+                    'source_a': {'datasource_id': self.left_source_id, 'tables': left_tables},
+                    'source_b': {'datasource_id': self.right_source_id, 'tables': right_tables},
+                    'comparison_pairs': base['comparison_pairs'],
+                    'shared_keyword_evidence': evidence,
+                }
+                if base.get('partial_evidence'):
+                    payload['partial_evidence'] = True
+                if request_size(CROSS_COMPARE_SYSTEM, payload) > REQUEST_LIMIT:
+                    raise DiscoveryIncomplete('cross_source_comparison_oversized')
+            except Exception as exc:
+                if self.fatal_error(exc):
+                    raise
                 current = base['comparison_pairs']
                 if len(current) > 1:
                     middle = len(current) // 2
                     yield from self.cross_regions(current[:middle])
                     yield from self.cross_regions(current[middle:])
                 else:
-                    self.scope.setdefault('cross_failed_batches', []).append({
-                        'comparison_pairs': [list(current[0])],
-                        'error_type': 'cross_source_comparison_oversized'})
-                    self.save()
+                    self.mark_incomplete('comparison_inputs', {'comparison_pairs': current}, exc)
+                    log_failure('comparison_inputs', current, exc)
                 continue
             yield payload
 
@@ -256,7 +272,20 @@ class CrossSourceDiscovery(KeywordDiscovery):
             return cached['proposals']
         if cached is not None:
             self.work.retry_completed('stage',digest('cross_discovery'))
-        if not any(self.keyword_records.values()):
+        async def extract(batch):
+            result = await self.request('cross_keywords', KEYWORD_SYSTEM,
+                {'phase': 'keywords', 'tables': batch}, KeywordOutput)
+            for keyword in result['keywords']:
+                for source in {card['datasource_id'] for card in batch}:
+                    self.keyword_records[source].setdefault(normalize_keyword(keyword),
+                        {'keyword': keyword, 'items': None})
+
+        if self.keyword_focus:
+            batches = [selected for batch in self.keyword_batches() for source in self.source_ids
+                       if (selected := [card for card in batch
+                           if card['table_id'] in self.keyword_focus and card['datasource_id'] == source])]
+            await self.parallel_work(batches, 'extracting_cross_keywords', extract)
+        if not any(self.keyword_records.values()) and not self.keyword_focus:
             raise DiscoveryIncomplete('cross_source_keyword_inputs_missing')
         previous_failures=list(self.scope.get('cross_failed_batches',[]))
         for failure in previous_failures:
@@ -270,6 +299,7 @@ class CrossSourceDiscovery(KeywordDiscovery):
         covered = {tuple(pair) for pair in completed_pairs}
         tasks = list(self.cross_regions(set(self.pair_evidence) - covered))
         proposals = self.scope.setdefault('proposals', {})
+        self.recover_proposals(proposals)
         failures = self.scope.setdefault('cross_failed_batches', [])
 
         async def compare(payload):
@@ -285,16 +315,14 @@ class CrossSourceDiscovery(KeywordDiscovery):
                                  'error_type': type(exc).__name__, 'error': str(exc)[:500]})
                 self.save()
                 return
-            for relation in result['relations']:
-                relation = self.attach_keyword_evidence(relation)
-                proposals[self.proposal_key(relation)] = relation
+            self.keep_proposals(result['relations'], proposals)
             if not payload.get('partial_evidence'):
                 completed_pairs.extend(payload['comparison_pairs'])
             self.save()
 
         # A malformed or failed batch is a scoped gap, never a whole-job failure.
         await self.parallel_work(tasks, 'comparing_cross_source', compare)
-        normalized = [orient_reference(relation, self.cards) for relation in proposals.values()]
+        normalized = list(proposals.values())
         self.summary = {**self.summary, 'cross_failed_batches': len(failures),
                         'cross_proposals': len(normalized)}
         complete=not failures and not self.summary['cross_pair_budget_exceeded'] and not self.incomplete_units()

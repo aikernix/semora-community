@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test'
 
-async function studio(page: Page, openDrawer=true) {
+async function studio(page: Page, openDrawer=true, jobs: any[] = []) {
   const configuration = {
     domain: 'fixture', name: '关联演示', version: '1.0.0',
     objects: [
@@ -35,7 +35,7 @@ async function studio(page: Page, openDrawer=true) {
   await page.route('**/api/v1/datasources/*/source-ontology', route => new URL(route.request().url()).pathname.endsWith('/unmodeled/source-ontology')
     ? route.fulfill({ status: 404, json: { detail: '数据源尚未生成单源本体包' } })
     : route.fulfill({ json: { status: 'ready', object_count: 1, relation_count: 0 } }))
-  await page.route('**/api/v1/ontology/configurations/fixture/cross-source-analysis',route=>route.fulfill({json:{items:[]}}))
+  await page.route('**/api/v1/ontology/configurations/fixture/cross-source-analysis',route=>route.fulfill({json:{items:jobs}}))
   await page.route('**/api/v1/ontology/configurations/fixture/sources/extra', async route => {
     current = { ...current, sourcePackageRefs: [{ dataSourceId: 'db' }, { dataSourceId: 'db2' }, { dataSourceId: 'extra' }] }
     await route.fulfill({ json: current })
@@ -271,6 +271,7 @@ test('drawer reanalysis confirms first and can cancel without removing effective
   const drawer=page.locator('.t-drawer:visible')
   await drawer.getByRole('button',{name:'更新关联关系',exact:true}).click()
   await expect(page.locator('.t-dialog:visible')).toContainText('原有已生效关系保持可用')
+  await expect(page.locator('.t-dialog:visible')).toContainText('各自的选表范围')
   expect(starts).toBe(0)
   await page.locator('.t-dialog:visible').getByRole('button',{name:'确认分析',exact:true}).click()
   await expect(drawer.getByRole('button',{name:'取消任务',exact:true})).toBeEnabled()
@@ -281,4 +282,18 @@ test('drawer reanalysis confirms first and can cancel without removing effective
   await drawer.getByRole('button',{name:'更新关联关系',exact:true}).click()
   await expect(page.locator('.t-dialog:visible')).toBeVisible()
   expect(starts).toBe(1)
+})
+
+
+test('跨源关系结束后仍可查看阶段和失败数量', async ({ page }) => {
+  const job = {id:'cross-job', datasource_id:'db',peer_datasource_id:'db2',status:'failed',phase:'failed',progress:65}
+  await page.route('**/cross-source-analysis/cross-job/progress', route => route.fulfill({json:{
+    status:'failed',progress:65,phase:'comparing_cross_source',
+    stages:[{id:'comparing_cross_source',status:'partial',tasks:[
+      {id:'batch',kind:'progress_batch',status:'failed',reason:'等待超时'},
+    ]}],
+  }}))
+  await studio(page,false,[job])
+  await page.getByRole('button',{name:'查看进度',exact:true}).click()
+  await expect(page.getByRole('region',{name:'跨源分组关联分析',exact:true})).toContainText('失败 1')
 })

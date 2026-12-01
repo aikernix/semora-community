@@ -172,10 +172,16 @@ class Workflow:
         return {"task_superseded": True}
 
     async def _retrieve_node(self, state: AgentState) -> dict:
+        from .query_table_scope import QueryTableOutOfScope, project_query_tables
+
         run = self._run(state)
         self.emit(run, "retrieval.started", RunStatus.RETRIEVING)
         try:
             run.ontology, ontology_model = await self._ontology_snapshot(run.domain)
+            from .database_routes import modeling_service
+            run.ontology, ontology_model = project_query_tables(
+                run.ontology, ontology_model, modeling_service.repository,
+                modeling_service.datasources.repository, question=run.question)
             source_id = str(ontology_model.get("dataSourceId") or "")
             if not source_id:
                 raise ValueError("本体未绑定数据源")
@@ -224,7 +230,7 @@ class Workflow:
             )
             return {"ontology_model": ontology_model}
         except Exception as exc:
-            run.error = f"业务域绑定不可用：{exc}"
+            run.error = str(exc) if isinstance(exc, QueryTableOutOfScope) else f"业务域绑定不可用：{exc}"
             self.emit(run, "run.failed", RunStatus.FAILED, {"error": run.error}, "ontology")
             return {}
 

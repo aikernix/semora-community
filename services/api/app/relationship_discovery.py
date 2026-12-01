@@ -316,10 +316,11 @@ class Discovery:
                         raise DiscoveryIncomplete('comparison_fragment_oversized')
                     yield p
 
-    def comparison_tasks(self, groups, covered):
+    def comparison_tasks(self, groups, covered, *, focus_ids=None):
         wanted = set()
         for ids in groups:
-            wanted.update(itertools.combinations_with_replacement(ids, 2))
+            wanted.update((left, right) for left, right in itertools.combinations_with_replacement(ids, 2)
+                          if focus_ids is None or left in focus_ids or right in focus_ids)
         fresh = wanted - covered
         # Pack across all overlapping groups while retaining their exact pair eligibility.
         ids = sorted({x for pair in fresh for x in pair})

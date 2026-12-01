@@ -21,6 +21,37 @@ def setup_service():
     return service,repo,sources
 
 
+def test_onboarding_status_hides_raw_exception(monkeypatch, caplog):
+    from fastapi import FastAPI
+
+    service, repo, _ = setup_service()
+    message = 'fixture internal path /internal/fixture-checkpoint'
+
+    async def review(*_):
+        raise RuntimeError(message)
+
+    monkeypatch.setattr(service, '_semantic_review', review)
+    monkeypatch.setattr(database_routes, 'modeling_service', service)
+    monkeypatch.setattr(database_routes, 'datasource_service', service.datasources)
+
+    async def analyze():
+        job = service.start('source', relations_only=True, fresh=True)
+        await service.tasks[job['id']]
+        return job
+
+    job = asyncio.run(analyze())
+    app = FastAPI()
+    app.include_router(database_routes.router)
+    path = '/api/v1/datasources/source/onboarding'
+    with TestClient(app) as client:
+        public = client.get(path).json()
+        progress = client.get(f"{path}/{job['id']}/progress").json()
+    assert public['status'] == 'failed'
+    assert public['error'] == progress['error']
+    assert message not in str(public) and message not in str(progress)
+    assert message in caplog.text
+
+
 def test_job_progress_never_regresses_through_phases_or_retries():
     service,repo,_=setup_service()
     job=repo.create_job('source')
@@ -35,6 +66,129 @@ def test_job_progress_never_regresses_through_phases_or_retries():
     assert job['progress']==99
     service._update(job,'completed','complete',100)
     assert job['progress']==100
+
+
+def test_online_scope_limits_research_and_keeps_full_catalog_and_old_edges(monkeypatch):
+    from fastapi import FastAPI
+    from app.datasource_modeling import _candidate
+
+    service, repo, sources = setup_service()
+    source = sources.get('source')
+    tables = source.scan_result['tables']
+    tables.extend({'id': f's.{name}', 'name': name, 'columns': [{'name': 'id', 'type': 'bigint'}]}
+                  for name in ('existing', 'outside', 'added'))
+    sources.save(source)
+    ids = [table['id'] for table in tables]
+    old = [_candidate('source', 'source', tables[0], ['entity_ref'], target, ['id'], 'single_source', [],
+                      status='accepted', grade='manual') for target in tables[1:3]]
+    repo.replace_candidates(old, 'previous', 'previous')
+    repo.save_package('source', 'previous', {'objects': [], 'relations': [], 'relationshipRecords': old}, 'ready', 0)
+    visits = []
+
+    async def review(candidates, maps, job, persisted_only):
+        visits.append((set(maps['source']), job['details']['analysis_plan']['focus_ids']))
+        if len(visits) == 2:
+            assert not candidates  # Incremental runs do not re-review the old pair.
+
+    monkeypatch.setattr(service, '_semantic_review', review)
+    monkeypatch.setattr(database_routes, 'modeling_service', service)
+    monkeypatch.setattr(database_routes, 'datasource_service', SimpleNamespace(repository=sources))
+    app = FastAPI()
+    app.include_router(database_routes.router)
+    client = TestClient(app)
+    path = '/api/v1/datasources/source/relationships/analysis-scope'
+    assert client.get(path).json()['table_ids'] is None
+    assert client.put(path, json={'table_ids': []}).status_code == 422
+    assert client.put(path, json={'table_ids': ['missing']}).status_code == 422
+
+    async def run_analysis():
+        plan = service.relationship_plan('source', tables)
+        job = service.start('source', relations_only=True, fresh=True, analysis_plan=plan)
+        await service.tasks[job['id']]
+        assert job['status'] == 'completed', job
+        package = repo.get_package('source')['payload']
+        assert len(package['objects']) == len(tables)
+        assert {relation['id'] for relation in package['relationshipRecords']} == {edge['id'] for edge in old}
+
+    assert client.put(path, json={'table_ids': ids[:2]}).json()['selected'] == 2
+    asyncio.run(run_analysis())
+    extended = [*ids[:2], ids[3]]
+    assert client.put(path, json={'table_ids': extended}).json()['incremental'] == 1
+    asyncio.run(run_analysis())
+    assert visits == [(set(ids[:2]), None), (set(extended), [ids[3]])]
+
+    # A previously excluded table is newly eligible to pair with the added table.
+    assert client.put(path, json={'table_ids': None}).json()['incremental'] == 1
+    assert client.put(path, json={'table_ids': [ids[0], ids[3]]}).json()['selected'] == 2
+    response = client.get('/api/v1/datasources/source/relationships')
+    assert response.json()['total'] == 0
+    assert client.get('/api/v1/datasources/source/tables').json()['total'] == 4
+    assert client.get('/api/v1/datasources/source/tables?effective=true').json()['total'] == 2
+    assert client.put(path, json={'table_ids': extended}).json()['incremental'] == 1
+    assert client.get('/api/v1/datasources/source/relationships').json()['total'] == 1
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_cross_scope_withdrawal_and_reselection_only_compare_readded_tables(monkeypatch, legacy):
+    from app.datasource_modeling import _candidate, tables_digest
+
+    service, repo, sources = setup_service()
+    left = sources.get('source')
+    left.scan_result['tables'].append({'id': 's.extra', 'name': 'extra',
+                                      'columns': [{'name': 'id', 'type': 'bigint'}]})
+    right = DataSourceRecord('peer', 'Peer', 'postgresql', 'NO_CREDENTIAL', status='healthy')
+    right.scan_result['tables'] = [
+        {'id': f'p.{name}', 'name': name, 'columns': [{'name': 'id', 'type': 'bigint'}]}
+        for name in ('included', 'excluded')
+    ]
+    for item in (left, right):
+        sources.save(item)
+        repo.save_package(item.id, tables_digest(item.scan_result['tables']), {'objects': []}, 'ready', 0)
+    repo.set_relationship_scope('peer', ['p.included'])
+    existing = _candidate('source', 'peer', left.scan_result['tables'][1], ['id'],
+                          right.scan_result['tables'][0], ['id'], 'cross_source', [],
+                          status='accepted', grade='manual')
+    existing['domain'] = 'demo'
+    visits = []
+
+    async def review(candidates, maps, job):
+        visits.append(({sid: set(tables) for sid, tables in maps.items()}, job['details']['cross_scope_focus']))
+        service._update(job, 'profiling', 'comparing_cross_source', 60, details={**job['details']})
+        if job['details']['cross_scope_focus']:
+            candidates.append({**existing, 'status': 'rejected'})
+
+    monkeypatch.setattr(service, '_semantic_review', review)
+    monkeypatch.setattr(database_routes, 'modeling_service', service)
+    monkeypatch.setattr(database_routes, 'datasource_service', service.datasources)
+
+    async def run():
+        async def analyze():
+            job = service.start_cross_source('demo', 'source', 'peer')
+            await service.tasks[job['id']]
+            assert job['status'] == 'completed', job
+            return job
+
+        first = await analyze()
+        repo.replace_candidates([existing], 'left', 'right')
+        if legacy:
+            first['details'] = {'relationships_updated': True}
+            first['status'] = 'completed_with_pending'
+            repo.save_job(first)
+        await database_routes.set_relationship_scope('source', database_routes.RelationshipScopeInput(table_ids=['s.t']))
+        if not legacy:
+            assert set(repo.get_job(first['id'])['details']['cross_scope_coverage']['source']) == {'s.t'}
+        await database_routes.set_relationship_scope('source', database_routes.RelationshipScopeInput(table_ids=None))
+        latest = await analyze()
+        if legacy:
+            assert latest['details']['cross_scope_coverage'] == {}
+        assert not latest['details']['cross_scope_additions']['source']
+        assert repo.list_cross_candidates('source', 'peer', 'demo')[0]['status'] == 'accepted'
+
+    asyncio.run(run())
+    assert visits == [
+        ({'source': {'s.t', 's.extra'}, 'peer': {'p.included'}}, None),
+        ({'source': {'s.t', 's.extra'}, 'peer': {'p.included'}}, {'source': ['s.extra'], 'peer': []}),
+    ]
 
 
 def test_resuming_terminal_job_starts_new_progress_but_keeps_it_monotonic():
@@ -112,6 +266,45 @@ def test_partial_single_source_job_keeps_effective_package_and_can_resume(monkey
                 job = service.resume_failed('source',job['id'])
                 await service.tasks[job['id']]
     asyncio.run(run())
+
+
+def test_single_source_publication_isolates_one_relation_and_preserves_old_mapping(monkeypatch):
+    import app.datasource_modeling as modeling
+
+    service, repo, sources = setup_service()
+    source = sources.get('source')
+    tables = source.scan_result['tables']
+    tables.extend({'id': f's.{name}', 'name': name, 'columns': [{'name': 'id', 'type': 'bigint'}]}
+                  for name in ('old', 'new'))
+    sources.save(source)
+    old, new = [modeling._candidate('source', 'source', tables[0], ['entity_ref'], target, ['id'],
+                'single_source', [], status='accepted', grade='manual') for target in tables[1:]]
+    objects, mapping = modeling.package_objects('source', tables)
+    original = modeling.package_relations
+    repo.save_package('source', 'previous', {'objects': objects, 'relations': original([old], mapping),
+                                            'relationshipRecords': [old]}, 'ready', 0)
+    repo.replace_candidates([old], 'previous', 'previous')
+
+    async def review(candidates, *args):
+        candidates.append(new)
+
+    def publish(candidates, mapping):
+        if candidates[0]['id'] == old['id']:
+            raise RuntimeError('fixture single mapping compilation failure')
+        return original(candidates, mapping)
+
+    monkeypatch.setattr(service, '_semantic_review', review)
+    monkeypatch.setattr(modeling, 'package_relations', publish)
+
+    async def analyze():
+        job = service.start('source', relations_only=True, fresh=True)
+        await service.tasks[job['id']]
+        assert job['status'] == 'completed_with_pending'
+        assert job['details']['research_failure_counts'] == {'publishing': 1}
+        result = repo.get_package('source')['payload']['relationshipRecords']
+        assert {item['id'] for item in result} == {old['id'], new['id']}
+
+    asyncio.run(analyze())
 
 
 def test_failed_keyword_stage_is_resumable_and_does_not_publish(monkeypatch,tmp_path):
@@ -382,7 +575,8 @@ def test_api_cancel_and_reanalyze_contract(monkeypatch):
     start=Mock(return_value={'id':'new','status':'queued'})
     monkeypatch.setattr(service,'start',start)
     assert client.post('/api/v1/datasources/source/relationships/analyze').status_code==202
-    start.assert_called_once_with('source',relations_only=True,fresh=True)
+    start.assert_called_once_with('source', relations_only=True, fresh=True,
+                                  analysis_plan=service.relationship_plan('source', sources.get('source').scan_result['tables']))
     sources.get('source').scan_result['tables']=[]
     assert client.post('/api/v1/datasources/source/relationships/analyze').status_code==202
     sources.get('source').scan_result.pop('tables')

@@ -398,7 +398,8 @@ def test_model_candidate_conversion_discards_only_invalid_proposals():
         'unsupported_relation_guard','unknown_relation_field','missing_relation_key_pairs','duplicate_relation_field']
 
 
-def test_cross_source_publication_keeps_valid_relations_when_one_mapping_is_incomplete():
+@pytest.mark.parametrize('unexpected_error', [False, True])
+def test_cross_source_publication_keeps_valid_relations_when_one_mapping_is_incomplete(monkeypatch, unexpected_error):
     import asyncio
     from types import SimpleNamespace
     from app.datasource_modeling import ModelingService, _candidate
@@ -408,6 +409,12 @@ def test_cross_source_publication_keeps_valid_relations_when_one_mapping_is_inco
     bad=_candidate('a','b',source,['x'],target,['id'],'cross_source',[])
     good['id']='good';bad['id']='bad';good['status']=bad['status']='accepted'
     bad['condition_template']['guards']=[{'side':'source','field':'missing','operator':'eq','value':'X'}]
+    if unexpected_error:
+        def package(candidates, mapping):
+            if candidates[0]['id'] == 'bad':
+                raise RuntimeError('fixture localized publication error')
+            return package_relations(candidates, mapping)
+        monkeypatch.setattr('app.datasource_modeling.package_relations', package)
     configuration={'objects':[
         {'name':'Source','dataSourceId':'a','metadata':{'sourceTableId':'source'},
          'properties':[{'column':'x','name':'x'}]},
@@ -419,7 +426,7 @@ def test_cross_source_publication_keeps_valid_relations_when_one_mapping_is_inco
         async def save_configuration(self,domain,value):self.saved=value
     ontology=Ontology()
     service=ModelingService(None,None,repository=SimpleNamespace(memory_candidates={}),ontology_service=ontology)
-    asyncio.run(service._apply_cross_relations('domain',[bad,good]))
+    assert asyncio.run(service._apply_cross_relations('domain',[bad,good])) == {'bad'}
     assert bad['status']=='unresolved' and bad['research_pending'] is True
     assert good['status']=='accepted'
     assert len(ontology.saved['relations'])==1

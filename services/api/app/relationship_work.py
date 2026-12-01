@@ -65,6 +65,39 @@ class RelationshipWork:
             return False
         raise WorkBusy('relationship_work_already_running')
 
+    def observe_batch(self, phase, key, status, error=None):
+        if not self.database:
+            return
+        try:
+            with self.repository._connect() as connection:
+                connection.execute("""INSERT INTO semora_meta.relationship_analysis_work
+                    (job_id,input_hash,kind,work_key,owner,status,payload)
+                    VALUES (%s,%s,'progress_batch',%s,%s,%s,
+                            jsonb_build_object('phase',%s::text,'error',%s::text,'started_at',now()))
+                    ON CONFLICT(job_id,input_hash,kind,work_key) DO UPDATE SET
+                    status=excluded.status, updated_at=now(),
+                    payload=CASE WHEN excluded.status='running' THEN excluded.payload
+                            ELSE relationship_analysis_work.payload || jsonb_build_object('error',%s::text) END""",
+                    (self.job_id,self.input_hash,key,self.owner,status,phase,error,error))
+        except Exception:
+            import logging
+            logging.getLogger(__name__).warning('Unable to record analysis batch progress', exc_info=True)
+
+    def progress_activity(self, kind, key, activity):
+        """Best-effort UI telemetry, independent of work leases and outcomes."""
+        if not self.database:
+            return
+        try:
+            with self.repository._connect() as connection:
+                connection.execute("""UPDATE semora_meta.relationship_analysis_work
+                    SET payload=COALESCE(payload,'{}'::jsonb) || jsonb_build_object('activity', %s::text),updated_at=now()
+                    WHERE job_id=%s AND input_hash=%s AND kind=%s AND work_key=%s
+                      AND owner=%s AND status='running'""",
+                    (activity,self.job_id,self.input_hash,kind,key,self.owner))
+        except Exception:
+            import logging
+            logging.getLogger(__name__).warning('Unable to record analysis activity', exc_info=True)
+
     def finish(self, kind, key, payload, keywords=(), *, remove_keywords=()):
         if not self.database:
             self.local[kind + ':' + key] = {'status': 'completed', 'payload': payload}
@@ -149,7 +182,7 @@ class RelationshipWork:
         with self.repository._connect() as connection:
             connection.execute('''UPDATE semora_meta.relationship_analysis_work SET status='failed',
                 owner=NULL,lease_until=NULL,updated_at=now()
-                WHERE job_id=%s AND input_hash=%s AND status='running' ''',(self.job_id,self.input_hash))
+                WHERE job_id=%s AND input_hash=%s AND kind<>'progress_batch' AND status='running' ''',(self.job_id,self.input_hash))
 
 
 def normalize_keyword(value):

@@ -20,7 +20,7 @@ def studio(monkeypatch):
         'relations':[{'name':'active','from':'event','to':'entity','condition':'event.owner_ref = entity.id','cardinality':'N:1'},
                      {'name':'internal','from':'event','to':'event','condition':'event.owner_ref = event.owner_ref','cardinality':'1:1'}]}
     class Ontology:
-        async def get_configuration(self,domain):
+        async def get_configuration(self,domain,*,effective=False):
             assert domain=='fixture';return deepcopy(configuration)
         async def save_configuration(self,domain,value):
             configuration.clear();configuration.update(deepcopy(value));return deepcopy(value)

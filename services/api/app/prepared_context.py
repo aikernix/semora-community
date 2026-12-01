@@ -3,7 +3,7 @@
 import json
 import re
 from copy import deepcopy
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from semora_agent.prompts import CONTEXT_SELECTION
 from .agent_context import compact_definition
 from .datasources import datasource_service
@@ -384,7 +384,15 @@ async def prepare_context(workflow, run, question, ontology, scope):
                 ensure_ascii=False,
             ),
         )
-        selection = ContextSelection.model_validate(raw)
+        try:
+            selection = ContextSelection.model_validate(raw)
+        except ValidationError as exc:
+            if ontology.get("queryScopedSources") and any(
+                error["loc"][0:1] == ("object_uses",) and error["loc"][-1] == "object"
+                and error["type"] == "string_too_short" for error in exc.errors()
+            ):
+                raise ValueError("本次需求未能在选表范围内找到可用的表，请核对数据源的关联分析范围。") from None
+            raise
     selection.objects = list(
         dict.fromkeys([*selection.objects, *(use.object for use in selection.object_uses)])
     )

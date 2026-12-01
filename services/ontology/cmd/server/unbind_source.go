@@ -131,6 +131,9 @@ func (s *server) unbindSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	value, err := s.store.unbindSource(r.Context(), r.PathValue("domain"), r.PathValue("source"))
+	if err == nil {
+		value, err = scopeOntology(r.Context(), s.store.db, value)
+	}
 	if isNotFound(err) {
 		jsonResponse(w, 404, map[string]string{"error": "业务域不存在"})
 		return

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api } from '../api'
+import RelationshipProgressDrawer from '../components/RelationshipProgressDrawer.vue'
 import { hasRole } from '../auth'
 import DeleteResourceDialog from '../components/DeleteResourceDialog.vue'
 import { ontologyNames } from '../ontologyNames'
@@ -187,6 +188,13 @@ function editReviewRelation(row:any) {
 }
 function openPair(pair:any){selectedPairKey.value=pair.key;relationFilter.value='all';pairDrawerVisible.value=true}
 function openPairPicker(){error.value='';crossLeft.value='';crossRight.value='';pairPickerVisible.value=true}
+const progressTarget = ref<{ title:string; mode:'cross'; load:()=>Promise<any> }>()
+function openProgress(pair:any) {
+  if (!pair.job?.id) return
+  const domain = encodeURIComponent(selectedDomain.value), job = encodeURIComponent(pair.job.id)
+  progressTarget.value = {title:`${pair.left.name} ↔ ${pair.right.name}`,mode:'cross',
+    load:async () => (await api.get(`/ontology/configurations/${domain}/cross-source-analysis/${job}/progress`)).data}
+}
 function canAnalyze(pair:any){return !saving.value&&!startingPair.value&&terminalJob(pair.job)&&[pair.left.id,pair.right.id].every(id=>crossSources.value.some(s=>s.id===id))}
 function requestAnalysis(pair:any){if(canAnalyze(pair)){error.value='';analysisConfirmation.value=pair}}
 async function resumeCrossAnalysis(pair:any){
@@ -465,7 +473,7 @@ onUnmounted(() => { if (crossTimer) clearTimeout(crossTimer) })
                 <td>{{ pair.counts.pending }}</td>
                 <td>{{ pair.counts.disabled }}</td>
                 <td><span class="table-status" :class="{ running: !terminalJob(pair.job), failed: pair.job?.status === 'failed', pending: terminalJob(pair.job) && pair.counts.pending && pair.job?.status !== 'failed', ready: terminalJob(pair.job) && !pair.counts.pending && pair.rows.length && pair.job?.status !== 'failed' }">{{ pairState(pair) }}</span></td>
-                <td><t-button theme="primary" variant="text" size="small" @click="openPair(pair)">查看关联关系</t-button></td>
+                <td><t-button theme="primary" variant="text" size="small" @click="openPair(pair)">查看关联关系</t-button><t-button v-if="pair.job" variant="text" theme="primary" size="small" @click="openProgress(pair)">查看进度</t-button></td>
               </tr>
             </tbody>
           </table>
@@ -483,18 +491,19 @@ onUnmounted(() => { if (crossTimer) clearTimeout(crossTimer) })
         <div class="drawer-toolbar"><t-button theme="primary" :disabled="saving||!terminalJob(selectedPair.job)" @click="openRelation()">添加关联关系</t-button><t-button variant="outline" :loading="startingPair===selectedPair.key" :disabled="!canAnalyze(selectedPair)" @click="requestAnalysis(selectedPair)">更新关联关系</t-button><t-button v-if="selectedPair.job?.details?.checkpoint_ref && (selectedPair.job?.status === 'failed' || (selectedPair.job?.status === 'completed_with_pending' && (selectedPair.job?.details?.technical_incomplete || selectedPair.job?.details?.research_pending)))" variant="outline" :loading="startingPair===selectedPair.key" :disabled="!canAnalyze(selectedPair)" @click="resumeCrossAnalysis(selectedPair)">继续上次分析</t-button><t-button v-if="!terminalJob(selectedPair.job)" theme="danger" :loading="cancellingPair===selectedPair.key||selectedPair.job.status==='cancelling'" :disabled="!canCancel(selectedPair)" @click="cancelCrossAnalysis(selectedPair)">{{selectedPair.job.phase==='publishing'?'正在发布结果':selectedPair.job.status==='cancelling'?'正在取消':'取消任务'}}</t-button></div>
         <div v-if="!terminalJob(selectedPair.job)" class="pair-job-info">
           <t-progress :percentage="selectedPair.job.progress || 0" size="small" />
-          <p>{{ crossMessage(selectedPair.job) }}</p>
+          <p>{{ crossMessage(selectedPair.job) }} <t-button variant="text" theme="primary" size="small" @click="openProgress(selectedPair)">查看进度</t-button></p>
         </div>
         <t-alert v-else-if="selectedPair.job?.details?.technical_incomplete || selectedPair.job?.details?.research_pending" theme="warning" :message="selectedPair.job?.details?.relationships_updated ? '已发布本轮确认的关联，未完成范围可续跑。' : '部分范围未完成，原生效关系保留。'" />
         <t-alert v-else-if="selectedPair.job?.error" theme="error" :message="names.text(selectedPair.job.error)" />
         <p v-else-if="selectedPair.job?.completed_at" class="pair-job-info">最近分析 <time :datetime="selectedPair.job.completed_at">{{ new Date(selectedPair.job.completed_at).toLocaleString() }}</time></p>
         <t-tabs v-model="relationFilter"><t-tab-panel value="all" :label="`全部 ${pairRows.length}`" /><t-tab-panel value="accepted" :label="`已生效 ${pairCounts.accepted||0}`" /><t-tab-panel value="pending" :label="`待审核 ${pairCounts.pending||0}`" /><t-tab-panel value="disabled" :label="`已停用 ${pairCounts.disabled||0}`" /></t-tabs>
+        <t-button v-if="selectedPair.job && terminalJob(selectedPair.job)" variant="text" theme="primary" size="small" @click="openProgress(selectedPair)">查看进度</t-button>
         <div class="relation-list"><RelationshipCard v-for="{relation,id,status,decision_reason} in pagedRelations" :key="id" :source-table="objectOf(relation.from)?.table||names.display(relation.from)" :target-table="objectOf(relation.to)?.table||names.display(relation.to)" :source-fields="relationColumns(relation,'source')" :target-fields="relationColumns(relation,'target')" :source-label="sourceLabel(relation.from)" :target-label="sourceLabel(relation.to)" :cardinality="relation.cardinality" :status="status" :reason="names.text(decision_reason)" :condition="names.display(relation.condition)" :optional="relation.optional" :busy="saving||!terminalJob(selectedPair.job)" @edit="editReviewRelation({id,status,relation})" @decision="action=>action==='disable'?deletingRelation=relation:reviewRelation({id,status,relation},action)" /><div v-if="!visibleRelations.length" class="empty-list">{{ pairRows.length ? '当前状态下没有关联关系。' : '暂无表间关联，可点击「添加关联关系」手动添加。' }}</div></div>
         <t-pagination v-if="visibleRelations.length > 20" v-model="relationPage" :total="visibleRelations.length" :page-size="20" />
       </div>
     </t-drawer>
     <t-dialog :visible="!!analysisConfirmation" header="确认重新分析关联关系" :confirm-btn="{content:'确认分析',loading:!!startingPair}" :cancel-btn="{disabled:!!startingPair}" :close-btn="!startingPair" :close-on-overlay-click="!startingPair" :close-on-esc-keydown="!startingPair" @confirm="analyzeCrossSource(analysisConfirmation.left.id,analysisConfirmation.right.id)" @close="analysisConfirmation=null" @cancel="analysisConfirmation=null">
-      <p>将重新分析“{{analysisConfirmation?.left.name}}”与“{{analysisConfirmation?.right.name}}”之间的关联。分析可能需要几分钟并消耗模型额度。</p><p>分析期间可取消；原有已生效关系保持可用，完整分析成功后才更新结果。</p><t-alert v-if="error" theme="error" :message="error" />
+      <p>将按两个数据源各自的选表范围分析“{{analysisConfirmation?.left.name}}”与“{{analysisConfirmation?.right.name}}”之间的关联。分析可能需要几分钟并消耗模型额度。</p><p>分析期间可取消，原有已生效关系保持可用。已确认的结果会发布，未完成范围可续跑。</p><t-alert v-if="error" theme="error" :message="error" />
     </t-dialog>
     <t-dialog v-model:visible="pairPickerVisible" header="新增库间关联" :footer="false" width="520px" :close-on-overlay-click="!startingPair" :close-btn="!startingPair">
       <div class="domain-form management-controls"><p>选择当前业务域已绑定的两个数据源进行关联分析，结果在对应卡片中查看。</p><t-alert v-if="error" theme="error" :message="error" />
@@ -549,6 +558,8 @@ onUnmounted(() => { if (crossTimer) clearTimeout(crossTimer) })
       <p>确认停用“{{ deletingRelation?.label || deletingRelation?.name }}”？新查询不再使用该关联，可在“已停用”中重新启用。</p>
     </t-dialog>
   </div>
+  <RelationshipProgressDrawer v-if="progressTarget" :visible="true" v-bind="progressTarget" @update:visible="visible=>{if(!visible)progressTarget=undefined}" />
+
 </template>
 
 <style scoped>

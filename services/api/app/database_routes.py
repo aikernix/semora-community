@@ -17,7 +17,8 @@ from .mdl_export import build_mdl, merge_snapshot, column_type
 from .datasource_table_storage import tables_digest
 from .ontology import ontology_service
 from .datasource_modeling import ModelingService, TERMINAL, _indexed, package_objects, package_relations, GENERATOR_VERSION, sampling_key
-from .relation_output import clean_relations
+from .relation_output import clean_relations, published_relationship
+from .relationship_progress import public_analysis_job
 
 router=APIRouter(prefix="/api/v1")
 TASKS={}
@@ -151,8 +152,12 @@ def datasource_tables(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     query: str = Query(default="", max_length=200),
+    effective: bool = False,
 ):
     source(identifier)
+    if effective:
+        selected = modeling_service.repository.relationship_scope(identifier)
+        return datasource_service.repository.table_page(identifier, query, page, page_size, table_ids=selected)
     return datasource_service.repository.table_page(identifier, query, page, page_size)
 
 
@@ -219,9 +224,10 @@ def relations(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
 ):
-    source(identifier)
+    selected = modeling_service.effective_tables(source(identifier))
     records = modeling_service.repository.list_candidates(identifier, "single_source")
-    visible = [item for item in records if _relationship_status(item) != "excluded"]
+    visible = [item for item in records if _relationship_status(item) != "excluded"
+               and all(item[f'{side}_table_id'] in selected for side in ('source', 'target'))]
     counts = {key: sum(_relationship_status(item) == key for item in visible)
               for key in ("accepted", "pending", "disabled")}
     counts["all"] = len(visible)
@@ -237,10 +243,10 @@ def _validated_manual_candidate(identifier: str, body: RelationshipEdit):
     if body.cardinality=='unknown':
         raise HTTPException(422,'请先选择明确的关联基数，再保存生效')
     item = source(identifier)
-    tables = {table.get("id"): table for table in item.scan_result.get("tables") or []}
+    tables = modeling_service.effective_tables(item)
     left, right = tables.get(body.source_table_id), tables.get(body.target_table_id)
     if not left or not right:
-        raise HTTPException(422, "关联关系引用了未扫描的数据表")
+        raise HTTPException(422, "关联关系须使用选表范围内的数据表")
     left_columns = {column.get("name"): column for column in left.get("columns") or []}
     right_columns = {column.get("name"): column for column in right.get("columns") or []}
     pairs = [pair.model_dump() for pair in body.key_pairs]
@@ -271,7 +277,7 @@ async def _save_source_relations(identifier, records):
     objects, mapping = package_objects(identifier, item.scan_result["tables"])
     records = clean_relations(records)
     relations = package_relations(records, mapping)
-    payload = {"datasourceId": identifier, "schemaHash": schema_hash, "objects": objects,
+    payload = {**old["payload"], "datasourceId": identifier, "schemaHash": schema_hash, "objects": objects,
                "relations": relations, "relationshipRecords": records}
     await modeling_service._commit_source_package(identifier,schema_hash,payload,item.scan_result['tables'])
 
@@ -290,10 +296,11 @@ async def _write_manual_relation(identifier, body, candidate_id=None):
         if candidate_id and previous is None:
             previous=next((r for r in modeling_service.repository.list_candidates(identifier,'single_source')
                            if r['id']==candidate_id and _relationship_status(r) in {'pending','disabled'}),None)
-        if candidate_id and not previous:
+        table_map = modeling_service.effective_tables(source(identifier))
+        if candidate_id and (not previous or any(previous[f'{side}_table_id'] not in table_map
+                                                for side in ('source', 'target'))):
             raise HTTPException(404, "关联关系不存在")
         from .query_relationships import validated_guards
-        table_map={t['id']:t for t in source(identifier).scan_result['tables']}
         guard_record={'source_datasource_id':identifier,'target_datasource_id':identifier,
                       'source_table_id':body.source_table_id,'target_table_id':body.target_table_id}
         guards=validated_guards(guard_record,(previous or {}).get('condition_template',{}).get('guards',[]),
@@ -320,6 +327,41 @@ async def add_relationship(identifier: str, body: RelationshipEdit):
     return await _write_manual_relation(identifier, body)
 
 
+class RelationshipScopeInput(BaseModel):
+    table_ids: list[str] | None
+
+
+@router.get("/datasources/{identifier}/relationships/analysis-scope")
+async def get_relationship_scope(identifier: str):
+    tables = source(identifier).scan_result.get("tables") or []
+    plan = modeling_service.relationship_plan(identifier, tables)
+    return {"table_ids": None if plan["configured_ids"] is None else plan["table_ids"],
+            "total": plan["total"], "selected": len(plan["table_ids"]),
+            "incremental": len(plan["focus_ids"] or [])}
+
+
+@router.put("/datasources/{identifier}/relationships/analysis-scope")
+async def set_relationship_scope(identifier: str, body: RelationshipScopeInput):
+    tables = source(identifier).scan_result.get("tables") or []
+    if any(identifier in {job['datasource_id'], job.get('peer_datasource_id')}
+           for job in modeling_service.repository.interrupted_jobs()):
+        raise HTTPException(409, '当前任务运行中，暂时不能修改关联分析范围')
+    selected = None if body.table_ids is None else sorted(set(body.table_ids))
+    if selected is not None and (not selected or not set(selected) <= {table["id"] for table in tables}):
+        raise HTTPException(422, '请选择至少一张仍在数据源目录中的表')
+    previous = modeling_service.relationship_plan(identifier, tables)
+    if selected != previous['configured_ids']:
+        from .relationship_inputs import digest
+        next_scope = set(selected) if selected is not None else {table['id'] for table in tables}
+        old_scope = set(previous['table_ids'])
+        retained = old_scope & next_scope
+        modeling_service.repository.set_relationship_scope(identifier, selected,
+            retained_coverage={k: v for k, v in previous['coverage'].items() if k in retained},
+            withdrawn=old_scope - next_scope, added=next_scope - old_scope,
+            legacy_cross=(previous['schema_hash'], {t['id']: digest(t) for t in tables if t['id'] in retained}))
+    return await get_relationship_scope(identifier)
+
+
 @router.put("/datasources/{identifier}/relationships/{candidate_id}")
 async def edit_relationship(identifier: str, candidate_id: str, body: RelationshipEdit):
     return await _write_manual_relation(identifier, body, candidate_id)
@@ -333,7 +375,9 @@ async def _decide_relationship(identifier: str, candidate_id: str, action: str):
     async with modeling_service.source_locks.setdefault(identifier, asyncio.Lock()):
         records = modeling_service.repository.list_candidates(identifier, "single_source")
         previous = next((record for record in records if record["id"] == candidate_id), None)
-        if not previous or _relationship_status(previous) == "excluded":
+        selected = modeling_service.effective_tables(item)
+        if (not previous or _relationship_status(previous) == "excluded"
+                or any(previous[f'{side}_table_id'] not in selected for side in ('source', 'target'))):
             raise HTTPException(404, "关联关系不存在")
         expected = {"approve": "pending", "reject": "pending", "disable": "accepted", "enable": "disabled"}[action]
         if _relationship_status(previous) != expected:
@@ -441,14 +485,33 @@ def onboarding_status(identifier: str, relationships_only: bool = False):
     source(identifier)
     job=modeling_service.repository.latest_job(identifier, relationships_only=relationships_only)
     if not job:raise HTTPException(404,"数据源尚未开始自动建模")
-    return {**job, "details": {key: value for key, value in job.get("details", {}).items()
-                               if key not in {"query_table_roles", "pending"}}}
+    return public_analysis_job(job)
+
+
+@router.get("/datasources/{identifier}/onboarding/{job_id}/progress")
+def datasource_relationship_progress(identifier: str, job_id: str):
+    source(identifier)
+    return analysis_progress_for(job_id, 'onboarding', 'datasource_id', identifier)
+
+
+def analysis_progress_for(job_id, kind, scope, value):
+    from .relationship_progress import relationship_progress
+    repository = modeling_service.repository
+    try:
+        job = repository.get_job(job_id)
+    except KeyError:
+        raise HTTPException(404, '关联分析任务不存在') from None
+    if job.get('kind') != kind or job.get(scope) != value or job.get('details', {}).get('metadata_only'):
+        raise HTTPException(404, '关联分析任务不存在')
+    return relationship_progress(repository, job)
 
 
 @router.post("/datasources/{identifier}/onboarding/retry",status_code=202)
 async def retry_onboarding(identifier: str):
     source(identifier)
     previous=modeling_service.repository.latest_job(identifier)
+    if (previous or {}).get('details', {}).get('relations_only'):
+        return await analyze_relationships(identifier)
     return modeling_service.start(identifier,force=False,metadata_only=bool((previous or {}).get('details',{}).get('metadata_only',True)))
 
 
@@ -456,7 +519,7 @@ async def retry_onboarding(identifier: str):
 async def resume_failed_analysis(identifier: str, job_id: str):
     source(identifier)
     try:
-        return modeling_service.resume_failed(identifier, job_id)
+        return public_analysis_job(modeling_service.resume_failed(identifier, job_id))
     except KeyError:
         raise HTTPException(404, '分析任务不存在') from None
     except ValueError as exc:
@@ -467,7 +530,7 @@ async def resume_failed_analysis(identifier: str, job_id: str):
 async def cancel_onboarding(identifier: str, job_id: str):
     source(identifier)
     try:
-        return await modeling_service.cancel(identifier, job_id)
+        return public_analysis_job(await modeling_service.cancel(identifier, job_id))
     except KeyError:
         raise HTTPException(404, "分析任务不存在") from None
     except ValueError as exc:
@@ -482,7 +545,10 @@ async def analyze_relationships(identifier: str):
     current=modeling_service.repository.latest_job(identifier)
     if current and current['status'] not in TERMINAL:
         raise HTTPException(409,'任务正在运行，不能重新分析')
-    return modeling_service.start(identifier, relations_only=True, fresh=True)
+    plan = modeling_service.relationship_plan(identifier, item.scan_result['tables'])
+    if plan['configured_ids'] is not None and not plan['table_ids']:
+        raise HTTPException(422, '请先在关联分析范围里选择数据表')
+    return modeling_service.start(identifier, relations_only=True, fresh=True, analysis_plan=plan)
 
 
 class RelationshipStageInput(BaseModel):
@@ -540,7 +606,7 @@ def relationship_stage_result(identifier:str,job_id:str,section:Literal['keyword
             values=[{'kind':'group',**g} for g in organized.get('groups',[])]+[
                 {'kind':'excluded',**h} for h in organized.get('excluded',[])]
         else: values=stage_result('discovery').get('proposals',[])
-        return {'job':job,'section':section,'items':values[(page-1)*page_size:page*page_size],
+        return {'job':public_analysis_job(job),'section':section,'items':values[(page-1)*page_size:page*page_size],
                 'page':page,'page_size':page_size,'total':len(values)}
     except KeyError:
         raise HTTPException(404,'阶段任务不存在') from None
@@ -556,11 +622,23 @@ async def rescan(identifier: str):
 
 @router.get("/datasources/{identifier}/source-ontology")
 def source_ontology(identifier: str):
-    source(identifier)
+    item = source(identifier)
     try:package=modeling_service.repository.get_package(identifier)
     except KeyError:raise HTTPException(404,"数据源尚未生成单源本体包") from None
-    package["candidates"]=[c for c in modeling_service.repository.list_candidates(identifier,"single_source") if c["status"] == "accepted"]
-    from .relation_output import clean_relations
+    selected = modeling_service.effective_tables(item)
+    def visible(record):
+        return all(record[f'{side}_table_id'] in selected for side in ('source', 'target'))
+    package = {**package, "candidates": [published_relationship(c)
+        for c in modeling_service.repository.list_candidates(identifier,"single_source")
+        if c["status"] == "accepted" and visible(c)]}
+    if modeling_service.repository.relationship_scope(identifier) is not None:
+        payload = package["payload"]
+        objects = [obj for obj in payload["objects"] if obj.get("metadata", {}).get("sourceTableId") in selected]
+        names = {obj["name"] for obj in objects}
+        relations = [rel for rel in payload["relations"] if {rel["from"], rel["to"]} <= names]
+        package.update(object_count=len(objects), relation_count=len(relations),
+            payload={**payload, "objects": objects, "relations": relations,
+                     "relationshipRecords": [r for r in payload.get("relationshipRecords", []) if visible(r)]})
     return clean_relations(package)
 
 
@@ -607,7 +685,7 @@ async def unbind_source_package(domain:str,identifier:str):
 @router.get('/ontology/configurations/{domain}/relationships')
 async def domain_relationships(domain:str):
     from .domain_relationships import review_rows
-    configuration=await ontology_service.get_configuration(domain)
+    configuration=await ontology_service.get_configuration(domain,effective=True)
     rows=review_rows(configuration,domain,modeling_service)
     return clean_relations({'items':rows,'counts':{status:sum(r['status']==status for r in rows) for status in ('accepted','pending','disabled')}})
 
@@ -622,7 +700,8 @@ async def edit_domain_relationship(domain:str,identifier:str,body:dict):
     from .domain_relationships import review_rows,save_domain_relation
     ensure_domain_idle(domain)
     configuration=await ontology_service.get_configuration(domain)
-    if not any(r['id']==identifier for r in review_rows(configuration,domain,modeling_service)):
+    effective=await ontology_service.get_configuration(domain,effective=True)
+    if not any(r['id']==identifier for r in review_rows(effective,domain,modeling_service)):
         raise HTTPException(404,'跨库关联关系不存在')
     return await save_domain_relation(domain,identifier,body,configuration,modeling_service,ontology_service)
 
@@ -632,7 +711,8 @@ async def decide_domain_relationship(domain:str,identifier:str,body:Relationship
     from .domain_relationships import review_rows,records_for_domain,save_domain_relation,manual_record,KNOWN_CARDINALITIES
     ensure_domain_idle(domain)
     configuration=await ontology_service.get_configuration(domain)
-    row=next((r for r in review_rows(configuration,domain,modeling_service) if r['id']==identifier),None)
+    effective=await ontology_service.get_configuration(domain,effective=True)
+    row=next((r for r in review_rows(effective,domain,modeling_service) if r['id']==identifier),None)
     if row is None:raise HTTPException(404,'跨库关联关系不存在')
     expected={'approve':'pending','reject':'pending','disable':'accepted','enable':'disabled'}[body.action]
     if row['status']!=expected:raise HTTPException(409,'当前关系状态不允许此操作')
@@ -663,7 +743,7 @@ async def list_cross_source_analysis(domain:str):
     configuration=await ontology_service.get_configuration(domain)
     bound={ref['dataSourceId'] for ref in configuration.get('sourcePackageRefs',[])}
     bound.update(obj.get('dataSourceId') or configuration.get('dataSourceId') for obj in configuration.get('objects',[]))
-    return clean_relations({'items':[{k:v for k,v in job.items() if k!='candidates'}
+    return clean_relations({'items':[public_analysis_job({k:v for k,v in job.items() if k!='candidates'})
         for job in modeling_service.repository.domain_cross_jobs(domain)
         if job['datasource_id'] in bound and job.get('peer_datasource_id') in bound]})
 
@@ -706,12 +786,17 @@ async def cross_source_status(domain: str,job_id: str):
     except KeyError:raise HTTPException(404,"跨源分析任务不存在") from None
     if job.get("domain")!=domain or job.get("kind")!="cross_source":raise HTTPException(404,"跨源分析任务不存在")
     if job["status"] in TERMINAL:
-        configuration = await ontology_service.get_configuration(domain)
+        configuration = await ontology_service.get_configuration(domain, effective=True)
         job["candidates"] = [r.get("metadata", {}).get("relationshipRecord") for r in configuration.get("relations", [])
             if r.get("metadata", {}).get("relationshipRecord", {}).get("scope") == "cross_source"
             and {r["metadata"]["relationshipRecord"]["source_datasource_id"], r["metadata"]["relationshipRecord"]["target_datasource_id"]}
             == {job["datasource_id"], job["peer_datasource_id"]}]
-    return clean_relations({**job, "details": {k: v for k, v in job.get("details", {}).items() if k not in {"query_table_roles", "pending"}}})
+    return clean_relations(public_analysis_job(job))
+
+
+@router.get('/ontology/configurations/{domain}/cross-source-analysis/{job_id}/progress')
+def cross_source_progress(domain: str, job_id: str):
+    return analysis_progress_for(job_id, 'cross_source', 'domain', domain)
 
 
 @router.post('/ontology/configurations/{domain}/cross-source-analysis/{job_id}/cancel')
@@ -719,6 +804,6 @@ async def cancel_cross_source_analysis(domain:str,job_id:str):
     try:
         job=modeling_service.repository.get_job(job_id)
         if job.get('domain')!=domain or job.get('kind')!='cross_source':raise KeyError(job_id)
-        return clean_relations(await modeling_service.cancel(job['datasource_id'],job_id,kind='cross_source'))
+        return clean_relations(public_analysis_job(await modeling_service.cancel(job['datasource_id'],job_id,kind='cross_source')))
     except KeyError:raise HTTPException(404,'跨源分析任务不存在') from None
     except ValueError as exc:raise HTTPException(409,str(exc)) from exc

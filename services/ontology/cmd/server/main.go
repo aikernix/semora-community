@@ -55,6 +55,9 @@ func (s *server) draft(w http.ResponseWriter, r *http.Request) {
 	domain := r.PathValue("domain")
 	if r.Method == http.MethodGet {
 		value, err := s.store.getDraft(r.Context(), domain)
+		if err == nil && r.URL.Query().Get("effective") == "true" {
+			value, err = scopeOntology(r.Context(), s.store.db, value)
+		}
 		if isNotFound(err) {
 			jsonResponse(w, 404, map[string]string{"error": "draft not found"})
 			return
@@ -103,6 +106,9 @@ func (s *server) publish(w http.ResponseWriter, r *http.Request) {
 		input.Domain = "retail_credit"
 	}
 	value, err := s.store.publish(r.Context(), input.Domain)
+	if err == nil {
+		value, err = s.store.scopedSnapshot(r.Context(), value)
+	}
 	if validation, ok := err.(*validationError); ok {
 		jsonResponse(w, 422, map[string]any{"error": validation.Error(), "issues": validation.issues})
 		return
@@ -162,6 +168,9 @@ func (s *server) knowledgeBinding(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) latest(w http.ResponseWriter, r *http.Request) {
 	value, err := s.store.latestSnapshot(r.Context(), domainQuery(r))
+	if err == nil && r.URL.Query().Get("full") != "true" {
+		value, err = s.store.scopedSnapshot(r.Context(), value)
+	}
 	if isNotFound(err) {
 		jsonResponse(w, 404, map[string]string{"error": "snapshot not found"})
 		return
@@ -180,6 +189,9 @@ func (s *server) paths(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snapshot, err := s.store.latestSnapshot(r.Context(), domainQuery(r))
+	if err == nil {
+		snapshot, err = s.store.scopedSnapshot(r.Context(), snapshot)
+	}
 	if err != nil {
 		jsonResponse(w, 404, map[string]string{"error": "snapshot not found"})
 		return

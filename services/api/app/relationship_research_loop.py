@@ -2,12 +2,22 @@
 from __future__ import annotations
 
 import asyncio
+from copy import deepcopy
 import json
 import logging
 
 from semora_agent.model import ModelRateLimitError
 from .relationship_capacity import model_concurrency
 from .relationship_context import complete, relation_batches, relation_payload, request_fits
+from .relationship_failures import fatal_error, log_failure
+
+
+def defer_review(candidate, stage, exc):
+    log_failure(stage, candidate['id'], exc)
+    candidate['evidence'].append({'kind': 'research_gap', 'reason': 'relation_processing_failed', 'stage': stage})
+    candidate['research_pending'] = True
+    if candidate['status'] != 'accepted':
+        candidate['status'] = 'unresolved'
 
 
 async def audit_structural_acceptances(candidates, fetch, persist):
@@ -24,17 +34,27 @@ async def audit_structural_acceptances(candidates, fetch, persist):
             evidence = {'kind': 'tool_unavailable',
                         'tool': 'profile', 'reason': type(exc).__name__, 'error_message': str(exc)[:500]}
         c['evidence'].append(evidence)
-        if evidence.get('kind') == 'value_profile':
-            from .relationship_review_policy import review_reasons
-            first = next((e for e in reversed(c['evidence']) if e.get('kind') == 'model_semantic_review'), {})
-            if review_reasons(c, first):
-                c['evidence'] = [e for e in c['evidence'] if e.get('kind') != 'research_complete']
+        try:
+            must_recheck = False
+            if evidence.get('kind') == 'value_profile':
+                from .relationship_review_policy import review_reasons
+                first = next((e for e in reversed(c['evidence']) if e.get('kind') == 'model_semantic_review'), {})
+                must_recheck = bool(review_reasons(c, first))
+                if must_recheck:
+                    c['evidence'] = [e for e in c['evidence'] if e.get('kind') != 'research_complete']
+            await persist([c])
+            if must_recheck:
                 rechecks.append(c)
-        await persist([c])
+        except Exception as exc:
+            if fatal_error(exc):
+                raise
+            if not isinstance(evidence, dict):
+                c['evidence'].pop()
+            defer_review(c, 'auditing_evidence', exc)
     return rechecks
 
 
-async def run(candidates, packet_for, fetch, model, persist, progress):
+async def run(candidates, packet_for, fetch, model, persist, progress, *, observe=None, stage='researching'):
     from .relationship_research import VERSION, SYSTEM, REVIEW_SYSTEM, DATA_GUIDANCE, with_data_guidance, decode_decision, factual_evidence
     from .relationship_evidence import finalize_relationships
     todo = []
@@ -60,8 +80,7 @@ async def run(candidates, packet_for, fetch, model, persist, progress):
     workers = model_concurrency()
     done = 0
 
-    async def batch(initial, fits):
-        nonlocal done
+    async def batch(initial, fits, activity=None):
         entries = [lookup[p["candidate_id"]] for p in initial]
         seen = set()
         async def obtain(c, kind):
@@ -69,9 +88,11 @@ async def run(candidates, packet_for, fetch, model, persist, progress):
                 return False
             seen.add((c["id"], kind))
             try:
+                if activity:
+                    activity('datasource_evidence' if kind == 'profile' else 'table_definition')
                 evidence = await fetch(c, kind)
             except Exception as exc:
-                evidence = {"kind": "tool_unavailable", "tool": kind, "reason": type(exc).__name__}
+                evidence = {"kind": "tool_unavailable", "tool": kind, "reason": type(exc).__name__, "stage": stage}
             c["evidence"].append(evidence)
             return True
 
@@ -130,7 +151,8 @@ async def run(candidates, packet_for, fetch, model, persist, progress):
                         return [*left, *right]
                     response = None
                     try:
-                        response = await complete(model, request_prompt, payload)
+                        response = await (complete(model, request_prompt, payload, activity=activity)
+                                          if activity else complete(model, request_prompt, payload))
                         from .relationship_research import normalize_research_response
                         response = normalize_research_response(response)
                         from .relationship_contracts import (ResearchOutput, CompactResearchOutput, DataResearchOutput,
@@ -138,12 +160,9 @@ async def run(candidates, packet_for, fetch, model, persist, progress):
                         compact = isinstance(response, dict) and any('outcome' in d for d in response.get('decisions',[]) if isinstance(d,dict))
                         response_contract = (DataResearchOutput if has_data else CompactResearchOutput) if compact else ResearchOutput
                         decision_contract = (DataCompactDecision if has_data else CompactDecision) if compact else Decision
-                        # First retry keeps strict batch validation. From the second retry onward,
-                        # malformed business decisions affect only their own candidate.
-                        if retry == 0:
-                            response_contract.model_validate(response)
-                        elif not isinstance(response,dict) or not isinstance(response.get('decisions'),list):
+                        if not isinstance(response,dict) or not isinstance(response.get('decisions'),list):
                             raise ValueError('invalid_structured_decision')
+                        response_contract.model_validate({**response, 'decisions': []})
                         values_out = response['decisions']
                         legacy_requests = response.get('requests', []) if isinstance(response, dict) else []
                         has_legacy_requests = isinstance(legacy_requests, list) and bool(legacy_requests)
@@ -152,8 +171,7 @@ async def run(candidates, packet_for, fetch, model, persist, progress):
                         for item_index, value in enumerate(values_out):
                             identifier = value.get('candidate_id') if isinstance(value, dict) else None
                             try:
-                                if retry >= 1:
-                                    decision_contract.model_validate(value)
+                                decision_contract.model_validate(value)
                                 if not has_data and isinstance(value, dict) and 'coverage' in value:
                                     raise ValueError('coverage_outside_data_review')
                                 parsed = decode_decision(value, lookup[identifier].get('condition_template',{}).get('guards',[])) if identifier in expected else None
@@ -161,17 +179,15 @@ async def run(candidates, packet_for, fetch, model, persist, progress):
                                     raise ValueError('invalid_structured_decision')
                                 values_by_id[identifier] = parsed
                             except Exception as item_exc:
-                                if retry == 0:
+                                if fatal_error(item_exc):
                                     raise
                                 item_errors[str(identifier or f'index:{item_index}')] = {
                                     'error_type': type(item_exc).__name__, 'error_message': str(item_exc)[:500]}
-                        if set(values_by_id) != expected and retry == 0 and not has_legacy_requests:
-                            raise ValueError('missing_structured_decisions')
                         if not values_by_id and expected and not has_legacy_requests:
                             # Empty/all-invalid batches have no valid decision to salvage yet.
                             raise ValueError('missing_structured_decisions')
                         missing_now = expected - values_by_id.keys()
-                        if retry >= 1 and missing_now:
+                        if missing_now:
                             item_diagnostics.update(item_errors)
                             repair_feedback = {'candidate_ids': sorted(missing_now), 'errors': {
                                 identifier: item_errors.get(identifier, {'error_message': '未返回合法decision'})
@@ -185,6 +201,8 @@ async def run(candidates, packet_for, fetch, model, persist, progress):
                         parsed_response = values_by_id
                         break
                     except Exception as exc:
+                        if fatal_error(exc):
+                            raise
                         from pydantic import ValidationError
                         received = response.get('decisions', []) if isinstance(response, dict) else []
                         received_ids = [v.get('candidate_id') for v in received if isinstance(v, dict)] if isinstance(received, list) else []
@@ -203,7 +221,8 @@ async def run(candidates, packet_for, fetch, model, persist, progress):
                         logging.getLogger('semora.model').info(json.dumps({'event': 'relationship.research.invalid', **diagnostic}, ensure_ascii=False))
                         if retry == 2 or isinstance(exc, ModelRateLimitError):
                             for identifier in expected:
-                                lookup[identifier]['evidence'].append({'kind':'research_gap','reason':type(exc).__name__, 'diagnostic': diagnostic})
+                                lookup[identifier]['evidence'].append({'kind':'research_gap','reason':type(exc).__name__,
+                                                                      'stage':stage, 'diagnostic': diagnostic})
                             break
                 if parsed_response is None:
                     return []
@@ -212,9 +231,10 @@ async def run(candidates, packet_for, fetch, model, persist, progress):
                     return []
                 requests = list(response.get("requests", [])) if has_legacy_requests else []
                 for value in values_out:
-                    if not isinstance(value, dict) or value.get("candidate_id") not in current:
+                    if not isinstance(value, dict) or not isinstance(value.get("candidate_id"), str) or value["candidate_id"] not in current:
                         continue
-                    for gap in value.get("gaps", []):
+                    gaps = value.get("gaps")
+                    for gap in gaps if isinstance(gaps, list) else []:
                         if isinstance(gap, dict) and gap.get("request") in {"definition", "profile"}:
                             requests.append({"candidate_id": value["candidate_id"], "kind": gap["request"]})
                 return requests
@@ -234,7 +254,8 @@ async def run(candidates, packet_for, fetch, model, persist, progress):
                     added = False
                     if allow_tools and attempt < 2:
                         for request in requests:
-                            if isinstance(request, dict) and request.get("candidate_id") in current:
+                            if (isinstance(request, dict) and isinstance(request.get("candidate_id"), str)
+                                    and request["candidate_id"] in current):
                                 added = await obtain(lookup[request["candidate_id"]], request.get("kind")) or added
                     if not added:
                         break
@@ -245,7 +266,7 @@ async def run(candidates, packet_for, fetch, model, persist, progress):
                     if identifier in decisions:
                         lookup[identifier]["evidence"].append({"kind": kind, **decisions[identifier]})
                     elif identifier not in oversized:
-                        gap = {"kind": "research_gap", "reason": "missing_valid_structured_decision"}
+                        gap = {"kind": "research_gap", "reason": "missing_valid_structured_decision", "stage": stage}
                         if identifier in item_diagnostics:
                             gap['diagnostic'] = item_diagnostics[identifier]
                         lookup[identifier]["evidence"].append(gap)
@@ -287,14 +308,61 @@ async def run(candidates, packet_for, fetch, model, persist, progress):
             for c in entries:
                 c["evidence"].append({"kind": "research_gap", "reason": "single_relation_context_oversized"})
         await persist(entries)
-        done += len(entries)
-        await progress(done, len(todo))
 
     queue = asyncio.Queue()
-    for group in relation_batches([packet_for(c) for c in todo], SYSTEM):
+    packets = []
+    for candidate in todo:
+        try:
+            packets.append(packet_for(candidate))
+        except Exception as exc:
+            if fatal_error(exc):
+                raise
+            defer_review(candidate, stage, exc)
+            if observe:
+                observe([candidate['id']], 'failed', 'relation_processing_failed')
+            done += 1
+    for group in relation_batches(packets, SYSTEM):
         queue.put_nowait(group)
+
+    async def isolated(group, fits, activity):
+        snapshots = {packet['candidate_id']: deepcopy(lookup[packet['candidate_id']]) for packet in group}
+        try:
+            await batch(group, fits, activity)
+        except Exception as exc:
+            if fatal_error(exc):
+                raise
+            # Discard half-applied decisions. A completed sibling checkpoint is reused on resume.
+            for identifier, snapshot in snapshots.items():
+                lookup[identifier].clear()
+                lookup[identifier].update(snapshot)
+            if len(group) == 1:
+                defer_review(lookup[group[0]['candidate_id']], stage, exc)
+                return
+            log_failure(stage, list(snapshots), exc)
+            midpoint = len(group) // 2
+            await isolated(group[:midpoint], fits, activity)
+            await isolated(group[midpoint:], fits, activity)
+
     async def worker():
+        nonlocal done
         while not queue.empty():
             group, fits = queue.get_nowait()
-            await batch(group, fits)
-    await asyncio.gather(*(worker() for _ in range(workers)))
+            key = [packet['candidate_id'] for packet in group]
+            if observe:
+                observe(key, 'running')
+            await isolated(group, fits, (lambda activity: observe(key, 'running', activity=activity)) if observe else None)
+            if observe:
+                gaps = [e.get('reason') for candidate_id in key for e in lookup[candidate_id]['evidence']
+                        if e.get('kind') in {'research_gap', 'tool_unavailable', 'profile_unavailable'}]
+                observe(key, 'failed' if gaps else 'completed', next(iter(sorted(g for g in gaps if isinstance(g, str))), None))
+            done += len(group)
+            await progress(done, len(todo))
+
+    tasks = [asyncio.create_task(worker()) for _ in range(min(workers, queue.qsize()))]
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

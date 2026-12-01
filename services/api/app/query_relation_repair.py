@@ -291,6 +291,8 @@ async def supplement(workflow, run, question, ontology, scope, saved, report, *,
                 return False
             guard()
             reference, latest = await workflow._ontology_snapshot(run.domain)
+            from .query_table_scope import keep_pinned_scope
+            reference, latest = keep_pinned_scope(reference, latest, ontology)
             guard()
             from .prepared_context import context_packet, input_binding, authorized_objects
             if not selected <= authorized_objects(run, latest).keys():

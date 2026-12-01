@@ -46,6 +46,29 @@ def test_first_stage_is_keyword_only_and_batches_commit_before_completion(tmp_pa
     assert len(model.calls)==5
 
 
+def test_incremental_keywords_only_read_new_tables_and_compare_with_existing_tables():
+    catalog = cards(4)
+    new = {key for key, card in catalog.items() if card['physical_table'] in {'s.t2', 's.t3'}}
+    keyword_tables, pairs = [], set()
+
+    class Model:
+        async def complete_json(self, system, user):
+            payload = json.loads(user)
+            if payload['phase'] == 'keywords':
+                keyword_tables.extend(table['table_id'] for table in payload['tables'])
+                return {'keywords': ['entity_ref']}
+            assert payload['phase'] == 'compare'
+            pairs.update(map(tuple, payload['comparison_pairs']))
+            return {'relations': []}
+
+    engine = KeywordDiscovery(catalog, Model(), {}, lambda: None, focus_ids=new)
+    asyncio.run(engine.run())
+
+    assert set(keyword_tables) == new
+    assert engine.retrieve('entity_ref')['total'] == len(catalog)
+    assert pairs == {(a, b) for a in catalog for b in catalog if a <= b and new.intersection((a, b))}
+
+
 @pytest.mark.parametrize('word',['id',' ID ','name','status','VARCHAR','字段'])
 def test_generic_search_terms_are_rejected_without_rejecting_business_abbreviations(word):
     with pytest.raises(ValueError,match='non_business_search_keyword'): keyword_set([word])

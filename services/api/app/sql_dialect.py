@@ -61,7 +61,7 @@ def parse_query(sql, dialect="postgres"):
     return trees[0]
 
 
-def readonly_tree(sql, allowed_tables, dialect="postgres"):
+def readonly_tree(sql, allowed_tables, dialect="postgres", *, strict_tables=False):
     if "__semora_bind_" in sql:
         raise SQLIssue("SQL使用了保留参数标识")
     try:
@@ -91,14 +91,19 @@ def readonly_tree(sql, allowed_tables, dialect="postgres"):
     )
     if any(tree.find(t) for t in forbidden):
         raise SQLIssue("查询包含非只读操作")
-    allowed = {s.casefold() for s in allowed_tables}
+    if strict_tables:
+        from .query_table_scope import scope_table_key, statement_table_key
+        allowed = {scope_table_key(s, dialect) for s in allowed_tables}
+    else:
+        allowed = {s.casefold() for s in allowed_tables}
     for scope in traverse_scope(tree):
         for _, source in scope.selected_sources.values():
             if isinstance(source, exp.Table):
                 if not isinstance(source.this, exp.Identifier):
                     raise SQLIssue("FROM只允许已发布物理表或先前结果表")
                 name = ".".join(p.name for p in source.parts)
-                if name.casefold() not in allowed:
+                key = statement_table_key(source, dialect) if strict_tables else name.casefold()
+                if key not in allowed:
                     raise SQLIssue("引用了当前步骤资料范围外的表：" + name)
     return tree
 
@@ -200,7 +205,8 @@ def compile_step(step, ontology, results=None, *, template=False, row_limit=1000
         ]
         dialect = dialect_for(step.data_source_id)
         source_label = datasource_service.repository.get(step.data_source_id).name
-    tree = readonly_tree(step.sql, allowed, step.dialect or "postgres")
+    scoped = step.engine == "source" and step.data_source_id in ontology.get("queryScopedSources", ())
+    tree = readonly_tree(step.sql, allowed, step.dialect or "postgres", strict_tables=scoped)
     if step.engine == "source":
         from .sql_column_refs import validate_physical_column_refs
 
@@ -323,6 +329,13 @@ def compile_step(step, ontology, results=None, *, template=False, row_limit=1000
         sqlglot.parse_one(sql, read=dialect)
     except (sqlglot.errors.SqlglotError, ValueError) as exc:
         raise SQLIssue("方言转换失败：" + str(exc)[:1500], stage="dialect_conversion") from exc
+    if scoped and dialect != (step.dialect or "postgres"):
+        from .query_table_scope import scope_table_key, statement_table_key
+        permitted = {scope_table_key(name, dialect) for name in allowed}
+        for scope in traverse_scope(sqlglot.parse_one(sql, read=dialect)):
+            for _, source in scope.selected_sources.values():
+                if isinstance(source, exp.Table) and statement_table_key(source, dialect) not in permitted:
+                    raise SQLIssue("方言转换后引用了当前步骤资料范围外的表：" + source.sql(dialect=dialect))
     if step.engine == "source":
         sql = sql.replace("%", "%%")
         for text, name in markers.items():

@@ -203,7 +203,7 @@ class DataSourceRepository:
         except KeyError as exc:
             raise KeyError("data source not found") from exc
 
-    def table_page(self, datasource_id: str, query: str = "", page: int = 1, page_size: int = 20):
+    def table_page(self, datasource_id: str, query: str = "", page: int = 1, page_size: int = 20, *, table_ids=None):
         self.get(datasource_id)
         query = query.strip()
         if self._dsn:
@@ -211,6 +211,9 @@ class DataSourceRepository:
             where = """datasource_id=%s AND (%s='' OR object_name ILIKE %s
                 OR schema_name ILIKE %s OR description ILIKE %s)"""
             params = (datasource_id, query, pattern, pattern, pattern)
+            if table_ids is not None:
+                where += " AND table_id=ANY(%s)"
+                params += (table_ids,)
             with self._connect() as connection:
                 total = connection.execute(
                     f"SELECT count(*) FROM semora_meta.datasource_tables WHERE {where}", params
@@ -232,6 +235,9 @@ class DataSourceRepository:
             ]
         else:
             values = list(self.get(datasource_id).scan_result.get("tables") or [])
+            if table_ids is not None:
+                selected = set(table_ids)
+                values = [table for table in values if table['id'] in selected]
             folded = query.casefold()
             if folded:
                 values = [

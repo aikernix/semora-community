@@ -48,6 +48,47 @@ async def verified_profile(*args):
             **direction,'forward':dict(direction),'reverse':dict(direction)}}
 
 
+def test_unexpected_review_error_is_isolated_and_completed_sibling_skips_resume(monkeypatch):
+    import app.relationship_research_loop as loop
+
+    rows = [candidate('valid'), candidate('failed')]
+    calls = []
+    broken = True
+    original = loop.relation_payload
+
+    def payload(packets, ids, *args, **kwargs):
+        if broken and 'failed' in ids:
+            raise RuntimeError('fixture relation packet failure')
+        return original(packets, ids, *args, **kwargs)
+
+    class Model:
+        async def complete_json(self, system, user):
+            ids = [row['candidate_id'] for row in json.loads(user)['candidates']]
+            calls.extend(ids)
+            return {'decisions': [verdict(identifier) for identifier in ids]}
+
+    async def persist(entries):
+        finalize_relationships(entries)
+
+    async def progress(*_):
+        pass
+
+    async def analyze():
+        await research(rows, lambda c: {'candidate_id': c['id'], 'evidence': c['evidence']},
+                       verified_profile, Model(), persist, progress)
+
+    monkeypatch.setattr(loop, 'relation_payload', payload)
+    asyncio.run(analyze())
+    assert rows[0]['status'] == 'accepted'
+    assert rows[1]['status'] == 'unresolved' and rows[1]['research_pending']
+    assert calls and set(calls) == {'valid'}
+    calls.clear()
+    broken = False
+    asyncio.run(analyze())
+    assert rows[1]['status'] == 'accepted'
+    assert calls and set(calls) == {'failed'}
+
+
 @pytest.mark.parametrize("oversized_candidate", [False, True])
 def test_review_splits_after_profile_enlarges_the_actual_request(oversized_candidate):
     from app.relationship_context import REQUEST_LIMIT, request_size
