@@ -2,7 +2,7 @@
 
 **A self-hosted natural-language analytics workbench for relational data.**
 
-English · [简体中文](README.zh-CN.md) · [Quickstart](#quickstart) · [Demo](docs/DEMO.md) · [Contact](#contact)
+English · [简体中文](README.zh-CN.md) · [Quickstart](#quickstart) · [Demo](docs/DEMO.md) · [Query workflow](#natural-language-queries) · [Contact](#contact)
 
 Ask Semora a business question. It uses the tables, fields, and relationships in a business domain to interpret the request, asks for clarification when needed, and runs read-only SQL. The workbench shows the results, the SQL, and an execution record.
 
@@ -93,14 +93,36 @@ flowchart LR
 
 ### Natural-language queries
 
+Semora gathers the material needed to answer a question, clarifies the business meaning when needed, and validates the SQL before read-only execution.
+
 ```mermaid
-flowchart LR
-    A["Submit a business question"] --> B["Interpret the request"]
-    B -->|Ambiguous| C["Ask the user to clarify"]
-    C --> B
-    B -->|Clear| D["Generate and validate SQL"]
-    D --> E["Execute read-only"]
-    E --> F["Return results and execution records"]
+%%{init: {"flowchart": {"wrappingWidth": 230, "nodeSpacing": 25, "rankSpacing": 35}}}%%
+flowchart TD
+    question["Submit a business question"] --> context["Gather context as needed<br/>Search knowledge and find ontology objects and relationships"]
+    context --> interpret["Interpret the request and outline the query"]
+    interpret --> decision{"Are the request and evidence sufficient?"}
+    decision -->|Need more context| context
+    decision -->|Business ambiguity| clarify["Show a clarification card"]
+    clarify --> respond["User selects an option or adds details"]
+    respond --> interpret
+    decision -->|Configuration gap| gap["Keep the request and show<br/>the missing configuration"]
+    decision -->|Ready| author["Generate a query plan<br/>and target-dialect SQL"]
+    author --> review["Check business intent<br/>for complex queries"]
+    review --> validate["Validate SQL structure,<br/>references and scope"]
+    validate --> explain["Run EXPLAIN where supported"]
+    explain -->|Passed| execute["Run the read-only plan<br/>Pass results across sources as needed"]
+    execute --> result["Return results and optional summary<br/>Keep SQL and execution records"]
+    validate -->|Repairable error| repair["Repair the SQL using the error details<br/>Up to three repairs"]
+    explain -->|Repairable error| repair
+    execute -->|Repairable error| repair
+    repair --> validate
+
+    classDef user fill:#fff4d2,stroke:#bf8b34,color:#382707
+    classDef agent fill:#f2eaff,stroke:#8956bd,color:#342344
+    classDef system fill:#e9f2ff,stroke:#5d86ba,color:#163453
+    class question,respond user
+    class interpret,author,review,repair agent
+    class context,decision,clarify,gap,validate,explain,execute,result system
 ```
 
 ## Database connectivity

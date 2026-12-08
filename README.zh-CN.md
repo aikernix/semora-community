@@ -2,7 +2,7 @@
 
 **可自托管的自然语言问数工作台，面向关系型数据库。**
 
-[English](README.md) · 简体中文 · [快速启动](#快速启动) · [界面演示](docs/DEMO.md) · [联系作者](#联系作者)
+[English](README.md) · 简体中文 · [快速启动](#快速启动) · [界面演示](docs/DEMO.md) · [查询流程](#自然语言查询) · [联系作者](#联系作者)
 
 把业务问题交给 Semora，它会结合业务域中的表、字段和关联理解需求，必要时请用户确认口径，再生成并执行只读 SQL。用户可以查看结果、执行的 SQL 和查询记录。
 
@@ -93,14 +93,36 @@ flowchart LR
 
 ### 自然语言查询
 
+Semora 按需准备查询资料，确认影响结果的业务口径，并在只读执行前校验 SQL。
+
 ```mermaid
-flowchart LR
-    A["提交业务问题"] --> B["理解需求"]
-    B -->|口径有歧义| C["用户澄清"]
-    C --> B
-    B -->|需求明确| D["生成并校验 SQL"]
-    D --> E["只读执行"]
-    E --> F["返回结果和执行记录"]
+%%{init: {"flowchart": {"wrappingWidth": 230, "nodeSpacing": 25, "rankSpacing": 35}}}%%
+flowchart TD
+    question["提交业务问题"] --> context["按需准备资料<br/>检索知识库，选择相关本体对象和关联关系"]
+    context --> interpret["分析需求并拟定查询方案"]
+    interpret --> decision{"需求和资料是否足够？"}
+    decision -->|缺少资料| context
+    decision -->|业务口径有歧义| clarify["展示澄清卡片"]
+    clarify --> respond["用户选择或补充口径"]
+    respond --> interpret
+    decision -->|技术配置缺口| gap["保留需求并提示缺少的配置"]
+    decision -->|需求明确| author["生成查询方案和目标方言 SQL"]
+    author --> review["复杂查询按需核对业务口径"]
+    review --> validate["校验 SQL 结构、引用和执行范围"]
+    validate --> explain["在支持的数据源上做 EXPLAIN 预检"]
+    explain -->|校验通过| execute["按计划执行只读查询<br/>按需在数据源间传递中间结果"]
+    execute --> result["返回结果，按需生成结果说明<br/>保留 SQL 和执行记录"]
+    validate -->|可修复错误| repair["根据错误详情定向修复 SQL<br/>最多修复三次"]
+    explain -->|可修复错误| repair
+    execute -->|可修复错误| repair
+    repair --> validate
+
+    classDef user fill:#fff4d2,stroke:#bf8b34,color:#382707
+    classDef agent fill:#f2eaff,stroke:#8956bd,color:#342344
+    classDef system fill:#e9f2ff,stroke:#5d86ba,color:#163453
+    class question,respond user
+    class interpret,author,review,repair agent
+    class context,decision,clarify,gap,validate,explain,execute,result system
 ```
 
 ## 数据库接入
