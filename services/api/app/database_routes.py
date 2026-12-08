@@ -29,8 +29,20 @@ def source(identifier):
 
 async def executor_request(method, path, **kwargs):
     executor=datasource_service.executor
+    timeout = 200
+    if path in {"datasources/scan", "datasources/profile-relationship"}:
+        from semora_agent.timeout_policy import task_timeouts
+        from .settings import settings_service
+
+        policy = task_timeouts() or settings_service.get().timeouts
+        scan = path == "datasources/scan"
+        seconds = policy.scan_seconds if scan else policy.relationship_profile_seconds
+        kwargs["json"] = {**kwargs["json"], "timeout_ms": seconds * 1000}
+        timeout = seconds + 17 if scan else max(200, 16 * (seconds + 12) + 10)
+    elif path == "query":
+        timeout = max(timeout, kwargs.get("json", {}).get("timeout_ms", 0) / 1000 + 17)
     try:
-        async with httpx.AsyncClient(timeout=200) as client:
+        async with httpx.AsyncClient(timeout=timeout) as client:
             response=await client.request(method,executor.base_url+"/internal/v1/"+path,
                 headers={"X-Semora-Internal-Token":executor.token},**kwargs)
             if not response.is_success:

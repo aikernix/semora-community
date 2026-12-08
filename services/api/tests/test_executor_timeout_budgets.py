@@ -40,3 +40,20 @@ def test_business_queries_use_requested_timeout_and_limits(monkeypatch,requested
         datasource={'datasource_id':'test','type':'oracle','secret_ref':'DATASOURCE_TEST_URL'})
     executor.execute_query(body)
     assert captured==[(expected,2500,64*1024**2)]
+
+
+def test_scan_timeout_override_is_only_used_for_that_executor_request(monkeypatch):
+    monkeypatch.setenv("SCAN_TIMEOUT_MS", "60000")
+    monkeypatch.setattr(executor.adapter_registry, "is_jdbc", lambda kind: True)
+    monkeypatch.setattr(executor.jdbc_adapter, "settings", lambda body: {})
+    budgets = []
+
+    def run(*args, **kwargs):
+        budgets.append(kwargs["timeout_ms"])
+        return {"tables": []}
+
+    monkeypatch.setattr(executor.jdbc_adapter, "run", run)
+    connection = {"datasource_id": "test", "type": "oracle", "secret_ref": "DATASOURCE_TEST_URL"}
+    executor.scan_datasource(executor.DataSourceScanInput(**connection, timeout_ms=105000))
+    executor.scan_datasource(executor.DataSourceScanInput(**connection))
+    assert budgets == [105000, 60000]

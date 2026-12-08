@@ -7,7 +7,8 @@ import json
 import logging
 import os
 import time
-from semora_agent.model import ModelRateLimitError
+from semora_agent.model import ModelRateLimitError, ModelTimeoutError, NoDeliveryError
+from semora_agent.timeout_policy import count_extra_requests
 from .relationship_capacity import model_concurrency
 from .relationship_context import complete, request_size, REQUEST_LIMIT
 from .relationship_inputs import digest
@@ -198,16 +199,21 @@ class Discovery:
         async def request():
             if request_size(system, payload) > REQUEST_LIMIT:
                 raise DiscoveryIncomplete('discovery_context_oversized')
-            for attempt in range(3):
+            phase = payload['phase']
+
+            def reserve():
                 if self.metrics['calls'] + self.metrics.get('research_calls', 0) >= int(os.getenv('RELATIONSHIP_MAX_MODEL_CALLS', '20000')):
                     raise DiscoveryIncomplete('model_call_budget_exhausted')
                 self.metrics['calls'] += 1
-                phase = payload['phase']
                 self.metrics[f'{phase}_calls'] = self.metrics.get(f'{phase}_calls', 0) + 1
                 self.save()
+
+            for attempt in range(3):
+                reserve()
                 result = None
                 try:
-                    result = await complete(self.model, system, payload)
+                    with count_extra_requests(reserve):
+                        result = await complete(self.model, system, payload)
                     result = self.validate_response(result, payload)
                     self.cache[key] = result
                     self.save()
@@ -230,7 +236,7 @@ class Discovery:
                     self.state.setdefault("response_failures", []).append(diagnostic)
                     self.save()
                     logging.getLogger("semora.model").info(json.dumps({"event": "relationship.response.invalid", "job_id": self.state.get("job_id"), **diagnostic}, ensure_ascii=False))
-                    if isinstance(exc, ModelRateLimitError):
+                    if isinstance(exc, (ModelRateLimitError, ModelTimeoutError, NoDeliveryError)):
                         raise
                     if attempt == 2:
                         pairs = payload.get('comparison_pairs', [])

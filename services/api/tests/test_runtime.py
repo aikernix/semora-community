@@ -71,10 +71,24 @@ def test_protocol_error_after_last_call_never_starts_another_model_request():
 
 
 def test_model_connection_test_requires_real_tool_calling(monkeypatch):
-    from app.main import app, model_settings
+    from app import main
+    from app.settings import SettingsRepository
+    from semora_agent.model_diagnostics import current_delivery_budget
+    from semora_agent.timeout_policy import task_timeouts
+    from semora_contracts import RuntimeTimeouts, SystemSettings
+
+    app, model_settings = main.app, main.model_settings
+    settings = SettingsRepository(dsn='')
+    settings.update(SystemSettings(timeouts=RuntimeTimeouts(model_test_seconds=40, model_test_retries=2)), 'admin')
+    monkeypatch.setattr(main, 'settings_service', settings)
+
     class Candidate:
         model = 'test-provider'
         async def complete_json(self, *args):
+            policy = task_timeouts()
+            assert policy.model_request_seconds == 40
+            assert policy.model_retries == 2
+            assert current_delivery_budget()[0] == 0
             return {'ok': True}
         async def complete_messages(self, *args, **kwargs):
             return {'tool_calls': []}

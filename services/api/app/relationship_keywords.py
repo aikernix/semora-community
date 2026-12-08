@@ -8,7 +8,8 @@ import os
 import time
 import traceback
 
-from semora_agent.model import ModelRateLimitError
+from semora_agent.model import ModelRateLimitError, ModelTimeoutError, NoDeliveryError
+from semora_agent.timeout_policy import count_extra_requests
 from .relationship_capacity import model_concurrency
 from .relationship_context import complete, request_size, REQUEST_LIMIT
 from .relationship_contracts import KeywordOutput, ProposalOutput, ProposedRelation, AgentConclusion, AgentAction, OrganizationOutput, prompt_schema
@@ -259,19 +260,23 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
             started=time.monotonic();attempt_number=0
             if not self.work.claim(kind,key):
                 return self.work.get(kind,key)['payload']
+            def reserve():
+                if self.metrics['calls']+self.metrics.get('research_calls',0)>=self.max_model_calls:
+                    raise DiscoveryIncomplete('model_call_budget_exhausted')
+                self.metrics['calls'] += 1
+                self.metrics[kind+'_calls'] = self.metrics.get(kind+'_calls',0)+1
+                self.save()
+
             try:
                 for attempt in range(attempts):
                     attempt_number=attempt+1
-                    if self.metrics['calls']+self.metrics.get('research_calls',0)>=self.max_model_calls:
-                        raise DiscoveryIncomplete('model_call_budget_exhausted')
-                    self.metrics['calls'] += 1
-                    self.metrics[kind+'_calls'] = self.metrics.get(kind+'_calls',0)+1
-                    self.save()
+                    reserve()
                     self.log_request('relationship.request.started',context,attempt=attempt_number,max_attempts=attempts,
                                      estimated_request_bytes=request_size(system,payload))
                     try:
-                        result = await complete(self.model,system,payload,trace_context={**context,'attempt':attempt_number},
-                            activity=lambda value: self.work.progress_activity(kind,key,value))
+                        with count_extra_requests(reserve):
+                            result = await complete(self.model,system,payload,trace_context={**context,'attempt':attempt_number},
+                                activity=lambda value: self.work.progress_activity(kind,key,value))
                         discarded=[]
                         keyword_discarded=[];duplicates=0
                         if contract is AgentConclusion:
@@ -333,13 +338,13 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
                                     'error_code':'invalid_output_contract' if isinstance(exc,ValidationError) else str(exc)[:1000],
                                     'details':{'validation':[{'path':list(e['loc']),'type':e['type']} for e in exc.errors()]}
                                         if isinstance(exc,ValidationError) else getattr(exc,'details',{}),
-                                    'will_retry':attempt<attempts-1 and not isinstance(exc, ModelRateLimitError),
+                                    'will_retry':attempt<attempts-1 and not isinstance(exc, (ModelRateLimitError, ModelTimeoutError, NoDeliveryError)),
                                     'traceback':traceback.format_tb(exc.__traceback__)}
                         self.state.setdefault('response_failures',[]).append({**context,**diagnostic})
                         self.save()
                         logging.getLogger('semora.model').info(json.dumps({'event':'relationship.compact_response.invalid',
                             **context,**diagnostic},ensure_ascii=False))
-                        if isinstance(exc, ModelRateLimitError) or attempt==attempts-1:
+                        if isinstance(exc, (ModelRateLimitError, ModelTimeoutError, NoDeliveryError)) or attempt==attempts-1:
                             raise
             except BaseException as exc:
                 failure={**context,'attempt':attempt_number,'error_type':type(exc).__name__,
@@ -738,7 +743,8 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
                     step=context['step'],proposals=len(context['relations']),unresolved_tables=len(context['unresolved_table_ids']))
                 return list(context['relations'].values())
             except Exception as exc:
-                if self.fatal_error(exc) or isinstance(exc, ModelRateLimitError):raise
+                if self.fatal_error(exc) or isinstance(exc, (ModelRateLimitError, ModelTimeoutError, NoDeliveryError)):
+                    raise
                 self.work.retry_completed('agent_conclusion',digest([self.version,CONCLUSION_SYSTEM,payload]))
                 context['conclusion_error']=str(exc)[:500];self.save()
         raise DiscoveryIncomplete('agent_conclusion_failed')

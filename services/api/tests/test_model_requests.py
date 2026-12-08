@@ -376,3 +376,44 @@ def test_relation_adapter_preserves_current_json_mode_and_disabled_thinking(monk
         return httpx.Response(200,json={'choices':[{'message':{'content':'{"ok":true}'},'finish_reason':'stop'}]})
     client=client_with_transport(monkeypatch,handler)
     assert asyncio.run(complete(client,'generic',{'tables':[]}))=={'ok':True}
+
+
+@pytest.mark.parametrize("failure,retries_field,timeout_field", [
+    ("read", "model_retries", "model_request_seconds"),
+    ("delivery", "delivery_retries", "query_delivery_seconds"),
+])
+def test_timeout_retry_uses_bound_snapshot_and_counts_extra_attempts(monkeypatch, failure, retries_field, timeout_field):
+    from unittest.mock import AsyncMock
+    import httpx
+    from semora_contracts import RuntimeTimeouts
+    from semora_agent import model as module
+    from semora_agent.timeout_policy import bind_timeouts, count_extra_requests
+
+    selected = RuntimeTimeouts(model_retries=0, delivery_retries=0, query_delivery_seconds=170)
+    selected = selected.model_copy(update={retries_field: 1})
+    events, attempts, extra = [], [], []
+
+    async def deliver(work, diagnostic, seconds):
+        work.close()
+        attempts.append(seconds)
+        if len(attempts) == 1:
+            if failure == "delivery":
+                raise module.NoDeliveryTimeoutError()
+            raise httpx.ReadTimeout("waiting for response")
+        return {"content": "{}"}
+
+    monkeypatch.setattr(module, "await_public_delivery", deliver)
+    monkeypatch.setattr(module, "retry_sleep", AsyncMock())
+    client = module.StructuredModel()
+    client.base_url, client.api_key = "http://model.test/v1", "test-key"
+
+    async def run():
+        with bind_timeouts(selected), count_extra_requests(lambda: extra.append(True)):
+            return await client._request({"messages": []}, lambda name, value: events.append((name, value)))
+
+    assert asyncio.run(run()) == {"content": "{}"}
+    assert attempts == [170, 170]
+    assert extra == [True]
+    timeout = next(value for name, value in events if name == "agent.request.timeout")
+    assert timeout["timeout_seconds"] == getattr(selected, timeout_field)
+    assert timeout["retries_remaining"] == 1

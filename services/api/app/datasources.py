@@ -380,12 +380,22 @@ class ExecutorDataSourceClient:
                 raise RuntimeError(f"Executor 配置请求失败：{type(exc).__name__}") from exc
 
     async def request(self, endpoint: str, item: DataSourceRecord, tables: list[str] | None = None) -> dict[str, Any]:
+        config = {"datasource_id": item.id, "type": item.type, "secret_ref": item.secret_ref}
+        if tables is not None:
+            config["tables"] = tables
+        timeout = 35
+        if endpoint == "scan":
+            from .settings import settings_service
+
+            seconds = settings_service.get().timeouts.scan_seconds
+            config["timeout_ms"] = seconds * 1000
+            timeout = seconds + 17
         try:
-            async with httpx.AsyncClient(timeout=35) as client:
+            async with httpx.AsyncClient(timeout=timeout) as client:
                 response = await client.post(
                     f"{self.base_url}/internal/v1/datasources/{endpoint}",
                     headers={"X-Semora-Internal-Token": self.token},
-                    json={"datasource_id": item.id, "type": item.type, "secret_ref": item.secret_ref, **({"tables": tables} if tables is not None else {})},
+                    json=config,
                 )
                 response.raise_for_status()
                 return response.json()

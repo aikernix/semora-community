@@ -541,9 +541,13 @@ class Workflow:
 
     async def _invoke_graph(self, run, inputs, *, config):
         from semora_agent.model_diagnostics import bind_run_log, debug_payload
+        from semora_agent.timeout_policy import bind_timeouts
+        from semora_contracts import RuntimeTimeouts
 
         counter = run.agent_memory.setdefault("http_log_state", [{}])[-1]
-        with bind_run_log(run, counter):
+        saved = (run.agent_memory.get("timeout_policy") or [None])[-1]
+        policy = RuntimeTimeouts.model_validate(saved) if saved is not None else settings_service.get().timeouts
+        with bind_run_log(run, counter), bind_timeouts(policy):
             debug_payload(
                 "workflow.enter",
                 {"question": run.question, "resume": getattr(inputs, "resume", None)},
@@ -557,6 +561,7 @@ class Workflow:
         self, run: QueryRun, settings: SystemSettings, *, auto_align: bool = False
     ) -> QueryRun:
         run.agent_memory["runtime_settings"] = [{"version": settings.policy_version}]
+        run.agent_memory["timeout_policy"] = [settings.timeouts.model_dump()]
         if run.status == RunStatus.FAILED:
             return run
         with traced_operation(

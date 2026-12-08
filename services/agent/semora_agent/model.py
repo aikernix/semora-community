@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from asyncio import sleep as retry_sleep
 from contextlib import suppress
 from .model_diagnostics import RequestDiagnostics, read_response, await_public_delivery, NoDeliveryTimeoutError, debug_payload,log_context,next_http_round
 
@@ -18,6 +19,10 @@ class ModelError(RuntimeError):
 
 class ModelServiceError(ModelError):
     """Provider/transport failure, distinct from application configuration bugs."""
+
+
+class ModelTimeoutError(ModelServiceError):
+    """A model call exhausted its configured transport timeout attempts."""
 
 
 class ModelRateLimitError(ModelServiceError):
@@ -112,6 +117,12 @@ class StructuredModel:
         return await self._request(body, kwargs.get('on_request_event'))
 
     async def _request(self, body, callback=None):
+        from .timeout_policy import reserve_extra_request, task_timeouts
+
+        policy = task_timeouts()
+        timeout_seconds = policy.model_request_seconds if policy else self.timeout_seconds
+        request_retries = policy.model_retries if policy else self.request_retries
+        delivery_retries = policy.delivery_retries if policy else 0
         body=dict(body)
         argument_limit=body.pop('_semora_tool_argument_limit',None)
         thinking=os.getenv('LLM_ENABLE_THINKING','').strip().lower()
@@ -121,7 +132,7 @@ class StructuredModel:
             thinking='' if options[1]=='omit' else options[1]
         from .model_diagnostics import current_delivery_budget
         scoped_budget = current_delivery_budget()
-        delivery_seconds=float(scoped_budget[0] if scoped_budget else os.getenv('LLM_NO_DELIVERY_SECONDS','60'))
+        delivery_seconds=float(scoped_budget[0] if scoped_budget else (policy.query_delivery_seconds if policy else os.getenv('LLM_NO_DELIVERY_SECONDS','60')))
         if delivery_seconds < 0:
             raise ModelError('LLM_NO_DELIVERY_SECONDS 不能为负数')
         if thinking not in {'','true','false'}:
@@ -138,20 +149,23 @@ class StructuredModel:
         callback=callback or (lambda *args:None)
         metadata={'model':self.model,'message_count':len(body['messages']),'tool_count':len(body.get('tools',[])),
                   'stream_requested':streaming,'request_bytes':len(json.dumps(body,ensure_ascii=False,separators=(',',':')).encode('utf-8')),
-                  'request_timeout_seconds':self.timeout_seconds,'thinking_mode':{'true':'enabled','false':'disabled','':'provider_default'}[thinking],
+                  'request_timeout_seconds':timeout_seconds,'thinking_mode':{'true':'enabled','false':'disabled','':'provider_default'}[thinking],
                   'max_tool_argument_chars':argument_limit}
         metadata['no_delivery_seconds']=delivery_seconds
-        for attempt in range(self.request_retries+1):
-            diagnostic=RequestDiagnostics({**metadata,**log_context(),'http_round':next_http_round(),'attempt':attempt+1},callback)
+        max_attempts = 1 + max(request_retries, delivery_retries)
+        for attempt in range(max_attempts):
+            if attempt:
+                reserve_extra_request()
+            diagnostic=RequestDiagnostics({**metadata,**log_context(),'http_round':next_http_round(),'attempt':attempt+1, 'max_attempts':max_attempts},callback)
             debug_payload('model.http.request',{'request_id':diagnostic.data['diagnostic_id'],
                 'http_round':diagnostic.data['http_round'],'attempt':attempt+1,'body':body},secrets=[self.api_key])
             diagnostic.emit('agent.request.started',f'正在请求模型，第 {attempt+1} 次尝试；约 {metadata["request_bytes"]} 字节')
             heartbeat=asyncio.create_task(diagnostic.heartbeat())
             try:
-                # Total request deadline remains 300s even if SSE keeps arriving.
-                async with asyncio.timeout(self.timeout_seconds):
+                # The request deadline still applies when SSE keeps arriving.
+                async with asyncio.timeout(timeout_seconds):
                     async def send_and_read():
-                        async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
                             async with client.stream('POST',self.endpoint,headers={'Authorization':f'Bearer {self.api_key}'},json=body,extensions={'trace':diagnostic.transport_trace}) as response:
                                 diagnostic.headers(response)
                                 response.raise_for_status()
@@ -164,17 +178,27 @@ class StructuredModel:
                 return result
             except NoDeliveryTimeoutError as exc:
                 diagnostic.data['timeout_kind']='no_delivery_deadline'
-                diagnostic.data['retryable']=False
-                diagnostic.emit('agent.request.timeout',f'模型 {delivery_seconds:g} 秒未交付答案或工具参数，停止本次请求，不自动重试；部分产物不执行')
+                retries_remaining = max(0, delivery_retries - attempt)
+                diagnostic.data.update(retryable=bool(retries_remaining), retries_remaining=retries_remaining,
+                                       timeout_seconds=delivery_seconds)
+                diagnostic.emit('agent.request.timeout',f'模型 {delivery_seconds:g} 秒未交付答案或工具参数；部分产物不执行')
+                if retries_remaining:
+                    diagnostic.emit('agent.request.retry',f'等待模型交付超时，1 秒后执行第 {attempt + 2} 次请求')
+                    await retry_sleep(1)
+                    continue
                 raise NoDeliveryError(scoped_budget[1] if scoped_budget else NoDeliveryError.public_message) from exc
             except (httpx.ReadTimeout,TimeoutError) as exc:
                 diagnostic.data['timeout_kind']='read_idle' if isinstance(exc,httpx.ReadTimeout) else 'request_deadline'
-                diagnostic.emit('agent.request.timeout',f'模型请求达到 {self.timeout_seconds:g} 秒等待限制；已保留响应进度')
-                if attempt<self.request_retries:
+                diagnostic.data.update(retries_remaining=max(0, request_retries - attempt),
+                                       retryable=attempt < request_retries, timeout_seconds=timeout_seconds)
+                diagnostic.emit('agent.request.timeout',f'模型请求达到 {timeout_seconds:g} 秒等待限制；已保留响应进度')
+                if attempt<request_retries:
                     diagnostic.data['next_attempt']=attempt+2
-                    diagnostic.emit('agent.request.retry',f'模型请求超时，正在进行第 {attempt+1}/{self.request_retries} 次重试；部分输出不执行')
+                    diagnostic.emit('agent.request.retry',f'模型请求超时，正在进行第 {attempt+1}/{request_retries} 次重试；部分输出不执行')
+                    if policy is not None:
+                        await retry_sleep(1)
                     continue
-                raise ModelServiceError(f'模型响应读取超时（ReadTimeout）：单次等待上限 {self.timeout_seconds:g} 秒，已重试 {self.request_retries} 次；请查看请求阶段及响应进度') from exc
+                raise ModelTimeoutError(f'模型响应读取超时（ReadTimeout）：单次等待上限 {timeout_seconds:g} 秒，已重试 {attempt} 次；请查看请求阶段及响应进度') from exc
             except asyncio.CancelledError:
                 diagnostic.emit('agent.request.cancelled','请求被上层取消（可能是Agent总时限或用户停止），已保留响应进度')
                 raise

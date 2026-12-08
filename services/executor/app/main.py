@@ -25,7 +25,7 @@ from .errors import database_error
 from .connection_settings import ConnectionSettings, connection_store
 
 
-from .timeouts import scan_timeout_ms, query_timeout_ms, relationship_profile_timeout_ms
+from .timeouts import scan_budget, scan_timeout_ms, query_timeout_ms, relationship_profile_timeout_ms
 
 app = FastAPI(title="Semora Read-only Executor", version="0.1.0")
 @app.exception_handler(RequestValidationError)
@@ -46,6 +46,7 @@ class DataSourceInput(BaseModel):
 
 
 class DataSourceScanInput(DataSourceInput):
+    timeout_ms: int | None = Field(default=None, ge=100, le=1800000)
     tables: list[str] | None = Field(default=None, min_length=1, max_length=1000)
     execution_id: str | None = Field(default=None, max_length=64)
 
@@ -298,7 +299,7 @@ def test_datasource(body: DataSourceInput, x_semora_internal_token: str | None =
 @app.post("/internal/v1/datasources/scan")
 def scan_datasource(body: DataSourceScanInput, x_semora_internal_token: str | None = Header(default=None)) -> dict:
     require_internal_token(x_semora_internal_token)
-    with scan_control.operation(body.execution_id):
+    with scan_budget(body.timeout_ms), scan_control.operation(body.execution_id):
         if adapter_registry.is_jdbc(body.type):
             result = jdbc_adapter.run(jdbc_adapter.settings(body), "scan", tables=body.tables or [], execution_id=body.execution_id, timeout_ms=scan_timeout_ms(), datasource_id=body.datasource_id)
         elif adapter_registry.protocol(body.type)=="mysql":
@@ -527,6 +528,7 @@ class ProfileGuard(BaseModel):
 
 
 class ProfileInput(BaseModel):
+    timeout_ms: int | None = Field(default=None, ge=100, le=300000)
     datasource: DataSourceInput
     target_datasource: DataSourceInput | None = None
     source_table: str = Field(min_length=1,max_length=800)
@@ -551,7 +553,7 @@ def _directional_relationship_profile(body: ProfileInput, x_semora_internal_toke
     from uuid import uuid4
     import logging
     profile_id = profile_id or uuid4().hex[:12]
-    timeout = relationship_profile_timeout_ms()
+    timeout = body.timeout_ms or relationship_profile_timeout_ms()
     sampling_method = 'database_random_distinct_keys'
 
     def run(tree, parameters, stage, max_rows, datasource):

@@ -115,7 +115,22 @@ export interface QuerySession {
   requirement_form?: Record<string, string>
 }
 
+export interface RuntimeTimeouts {
+  model_test_seconds: number
+  model_request_seconds: number
+  query_delivery_seconds: number
+  query_agent_seconds: number
+  relationship_delivery_seconds: number
+  scan_seconds: number
+  relationship_profile_seconds: number
+  model_retries: number
+  delivery_retries: number
+  model_test_retries: number
+  sql_retries: number
+}
+
 export interface SystemSettings {
+  timeouts: RuntimeTimeouts
   query_timeout_seconds: number
   explain_timeout_seconds: number
   max_result_rows: number

@@ -480,25 +480,38 @@ async def test_model_config(body: ModelConfigInput, request: Request):
     principal=getattr(request.state,'principal',None)
     if principal is not None and 'admin' not in principal.roles:
         raise HTTPException(403,'only admin can test model settings')
+    stage = '模型配置检查'
     try:
         candidate=model_settings.candidate(body)
-        candidate.timeout_seconds=20
-        result=await candidate.complete_json(PROBE_JSON,'连接测试。')
-        if result.get('ok') is not True:
-            raise ValueError('模型未返回要求的 JSON；请检查是否支持 JSON 输出')
-        probe = await candidate.complete_messages(
-            [{'role':'user','content':PROBE_TOOL}],
-            [{'type':'function','function':{'name':'semora_probe','description':'验证模型的原生工具调用能力','parameters':{'type':'object','properties':{'ok':{'type':'boolean'}},'required':['ok']}}}],
-            tool_choice={'type':'function','function':{'name':'semora_probe'}},
-        )
-        calls = probe.get('tool_calls') or []
-        if not any(c.get('function',{}).get('name') == 'semora_probe' and json.loads(c['function'].get('arguments','{}')).get('ok') is True for c in calls):
-            raise ValueError('模型未返回有效工具调用；多轮 Agent 需要支持 tool calling 的模型')
-        return {'ok':True,'model':candidate.model,'tool_calling':True}
+        policy = settings_service.get().timeouts
+        candidate.timeout_seconds = policy.model_test_seconds
+        candidate.request_retries = policy.model_test_retries
+        from semora_agent.timeout_policy import bind_timeouts
+        from semora_agent.model_diagnostics import delivery_budget
+
+        test_policy = policy.model_copy(update={"model_request_seconds": policy.model_test_seconds,
+                                                "model_retries": policy.model_test_retries,
+                                                "delivery_retries": 0})
+        stage = '结构化 JSON 输出'
+        with bind_timeouts(test_policy), delivery_budget(0, ""):
+            result=await candidate.complete_json(PROBE_JSON,'连接测试。')
+            if result.get('ok') is not True:
+                raise ValueError('模型未返回要求的 JSON；请检查是否支持 JSON 输出')
+            stage = '强制工具调用'
+            probe = await candidate.complete_messages(
+                [{'role':'user','content':PROBE_TOOL}],
+                [{'type':'function','function':{'name':'semora_probe','description':'验证模型的原生工具调用能力','parameters':{'type':'object','properties':{'ok':{'type':'boolean'}},'required':['ok']}}}],
+                tool_choice={'type':'function','function':{'name':'semora_probe'}},
+            )
+            calls = probe.get('tool_calls') or []
+            if not any(c.get('function',{}).get('name') == 'semora_probe' and json.loads(c['function'].get('arguments','{}')).get('ok') is True for c in calls):
+                raise ValueError('模型未返回有效工具调用；多轮 Agent 需要支持 tool calling 的模型')
+            return {'ok':True,'model':candidate.model,'tool_calling':True}
     except Exception as exc:
         from semora_agent.model import ModelError
         if isinstance(exc,(ValueError,ModelError)):
-            raise HTTPException(422,str(exc)) from exc
+            detail = f"{stage}：{exc}" if isinstance(exc, ModelError) else str(exc)
+            raise HTTPException(422, detail) from exc
         raise HTTPException(502,'模型连接测试失败') from exc
 
 

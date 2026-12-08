@@ -60,10 +60,14 @@ async def complete(model, system, payload, *, trace_context=None, activity=None)
     started = time.monotonic()
     try:
         from semora_agent.model_diagnostics import delivery_budget, json_model_options
-        seconds = float(os.getenv("RELATIONSHIP_NO_DELIVERY_SECONDS", "300"))
+        from semora_agent.timeout_policy import reserve_extra_request, task_timeouts
+        policy = task_timeouts()
+        seconds = policy.relationship_delivery_seconds if policy else float(os.getenv("RELATIONSHIP_NO_DELIVERY_SECONDS", "300"))
         if seconds <= 0:
             raise ValueError("RELATIONSHIP_NO_DELIVERY_SECONDS must be positive")
         for attempt in range(2):
+            if attempt:
+                reserve_extra_request()
             try:
                 if activity:
                     activity('model_slot')

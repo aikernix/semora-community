@@ -107,10 +107,13 @@ async def summarize_result(workflow, run):
             model = copy(workflow.model)
             model.request_retries = 0
             model.timeout_seconds = SUMMARY_TIMEOUT_SECONDS
-            raw = await asyncio.wait_for(
-                model.complete_json(RESULT_SUMMARY, json.dumps(summary_packet(workflow, run), ensure_ascii=False)),
-                timeout=SUMMARY_TIMEOUT_SECONDS,
-            )
+            from semora_agent.timeout_policy import bind_timeouts
+
+            with bind_timeouts(None):
+                raw = await asyncio.wait_for(
+                    model.complete_json(RESULT_SUMMARY, json.dumps(summary_packet(workflow, run), ensure_ascii=False)),
+                    timeout=SUMMARY_TIMEOUT_SECONDS,
+                )
             conclusion = ResultConclusion.model_validate(raw).conclusion.strip()
             if not conclusion:
                 raise ValueError("empty conclusion")

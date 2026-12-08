@@ -79,3 +79,75 @@ def test_query_and_explain_send_policy_values_with_transport_grace(monkeypatch):
     assert [(body["timeout_ms"], timeout) for body, timeout in received] == [(7000, 12), (90000, 95)]
     assert received[0][0]["max_rows"] == 4
     assert received[0][0]["max_bytes"] == 2 * 1024 * 1024
+
+
+def test_runtime_timeouts_use_deployment_defaults_and_legacy_updates_preserve_snapshot(monkeypatch):
+    from semora_contracts import RuntimeTimeouts
+
+    monkeypatch.setenv("LLM_NO_DELIVERY_SECONDS", "120")
+    monkeypatch.setenv("SCAN_TIMEOUT_MS", "75000")
+    repository = SettingsRepository(dsn="")
+    original = repository.get()
+    assert original.timeouts.query_delivery_seconds == 120
+    assert original.timeouts.scan_seconds == 75
+
+    updated = repository.update(SystemSettings(timeouts=RuntimeTimeouts(query_delivery_seconds=180)), "admin")
+    assert updated.timeouts.query_delivery_seconds == 180
+    assert original.timeouts.query_delivery_seconds == 120
+    assert repository.update(SystemSettings(query_timeout_seconds=50), "old-client").timeouts == updated.timeouts
+
+
+def test_runtime_timeouts_validate_nested_deadlines_and_probe_budget():
+    from semora_contracts import RuntimeTimeouts
+
+    with pytest.raises(ValueError, match="单次模型请求总时限"):
+        RuntimeTimeouts(query_delivery_seconds=401, model_request_seconds=400)
+    assert RuntimeTimeouts(model_test_seconds=67, model_test_retries=1).model_test_budget_seconds == 270
+    with pytest.raises(ValueError, match="270"):
+        RuntimeTimeouts(model_test_seconds=68, model_test_retries=1)
+
+
+def test_existing_query_and_queued_analysis_keep_their_first_timeout_policy(monkeypatch):
+    from types import SimpleNamespace
+    from app import settings, workflow
+    from app.datasource_modeling import ModelingRepository, ModelingService
+    from semora_agent.timeout_policy import task_timeouts
+    from semora_contracts import QueryRun, RuntimeTimeouts
+
+    repository = SettingsRepository(dsn="")
+    repository.update(SystemSettings(timeouts=RuntimeTimeouts(query_delivery_seconds=120)), "admin")
+    monkeypatch.setattr(settings, "settings_service", repository)
+    monkeypatch.setattr(workflow, "settings_service", repository)
+
+    async def scenario():
+        service = ModelingService(SimpleNamespace(), None, repository=ModelingRepository(dsn=""))
+        previous = repository.get().timeouts
+        started = asyncio.Event()
+        release = asyncio.Event()
+        observed = []
+
+        async def delayed_operation():
+            started.set()
+            await release.wait()
+            observed.append(task_timeouts().query_delivery_seconds)
+
+        job = service.repository.create_job("fixture")
+        service._schedule(job, delayed_operation())
+        await started.wait()
+        repository.update(SystemSettings(timeouts=RuntimeTimeouts(query_delivery_seconds=180)), "admin")
+        release.set()
+        await service.tasks[job["id"]]
+
+        async def graph(*args, **kwargs):
+            observed.append(task_timeouts().query_delivery_seconds)
+
+        w = SimpleNamespace(graph=SimpleNamespace(ainvoke=graph))
+        run = QueryRun(session_id="s", question="old query")
+        run.agent_memory["timeout_policy"] = [previous.model_dump()]
+        await workflow.Workflow._invoke_graph(w, run, {}, config={})
+        new_run = QueryRun(session_id="s", question="new query")
+        await workflow.Workflow._invoke_graph(w, new_run, {}, config={})
+        assert job["details"]["runtime_timeouts"]["query_delivery_seconds"] == 120
+        assert observed == [120, 120, 180]
+
+    asyncio.run(scenario())

@@ -462,6 +462,34 @@ class SQLArtifact(BaseModel):
     compilation: dict[str, Any] = Field(default_factory=dict)
 
 
+class RuntimeTimeouts(BaseModel):
+    model_test_seconds: int = Field(default=20, ge=1, le=90)
+    model_request_seconds: int = Field(default=300, ge=1, le=1800)
+    query_delivery_seconds: int = Field(default=60, ge=0, le=1800)
+    query_agent_seconds: int = Field(default=900, ge=1, le=7200)
+    relationship_delivery_seconds: int = Field(default=300, ge=1, le=1800)
+    scan_seconds: int = Field(default=60, ge=1, le=1800)
+    relationship_profile_seconds: int = Field(default=30, ge=1, le=300)
+    model_retries: int = Field(default=1, ge=0, le=2)
+    delivery_retries: int = Field(default=0, ge=0, le=1)
+    model_test_retries: int = Field(default=0, ge=0, le=2)
+    sql_retries: int = Field(default=1, ge=0, le=2)
+
+    @model_validator(mode="after")
+    def validate_budgets(self):
+        if max(self.query_delivery_seconds, self.relationship_delivery_seconds) > self.model_request_seconds:
+            raise ValueError("等待模型交付的时限不能超过单次模型请求总时限")
+        if self.query_agent_seconds < self.query_delivery_seconds:
+            raise ValueError("需求分析总时限不能短于问数等待模型交付的时限")
+        if self.model_test_budget_seconds > 270:
+            raise ValueError("模型测试两步的最坏耗时须在 270 秒以内，请降低单步时限或重试次数")
+        return self
+
+    @property
+    def model_test_budget_seconds(self):
+        return 2 * (self.model_test_seconds * (1 + self.model_test_retries) + self.model_test_retries)
+
+
 class SystemSettings(BaseModel):
     """Bounded query runtime settings; no retired approval/reviewer switches."""
 
@@ -470,6 +498,7 @@ class SystemSettings(BaseModel):
     max_result_rows: int = Field(default=RESULT_DEFAULT_ROWS, ge=1)
     max_result_mb: int = Field(default=RESULT_DEFAULT_MIB, ge=1)
     relationship_model_concurrency: int = Field(default=5, ge=1, le=64)
+    timeouts: RuntimeTimeouts = Field(default_factory=RuntimeTimeouts)
     preview_rows: int = Field(default=100, ge=1, le=1000)
     version: int = Field(default=1, ge=1)
     policy_version: str = ""

@@ -1,6 +1,7 @@
 """Sequential SQL execution and bounded, error-directed repair."""
 
 import asyncio
+from asyncio import sleep as retry_sleep
 import re
 from semora_contracts import ExecutionResult, RunStatus
 from semora_contracts.query_limits import EXECUTOR_HTTP_GRACE_SECONDS, EXPLAIN_TIMEOUT_DEFAULT_SECONDS
@@ -13,6 +14,7 @@ from .result_engine import local_query
 class SQLExecution:
     def __init__(self, workflow, run, ontology, settings):
         self.w, self.run, self.ontology, self.settings = workflow, run, ontology, settings
+        self.sql_retries = (settings.get("timeouts") or {}).get("sql_retries", 1)
 
     def failed_step(self, step, exc, stage, *, attempts=1):
         artifact = self.run.source_artifacts.get(step.name)
@@ -31,7 +33,7 @@ class SQLExecution:
             if stage == 'explain':
                 message = f'数据库执行计划预检超时（{seconds:g} 秒）'
             data.update(message=message, timeout_seconds=seconds, retryable=False,
-                        attempts=attempts, max_attempts=2 if stage=='execution' else 1, retries_remaining=0)
+                        attempts=attempts, max_attempts=self.sql_retries + 1 if stage=='execution' else 1, retries_remaining=0)
         self.run.agent_memory['execution_failure'] = [data]
         self.w.emit(self.run, 'source.step.failed', self.run.status, data, 'executor')
 
@@ -250,15 +252,17 @@ class SQLExecution:
                     if isinstance(exc, TimeoutError):
                         exc = ExecutorOperationError('timeout', diagnostic={'timeout_origin': 'system'})
                     if (error_stage == 'execution' and isinstance(exc, ExecutorOperationError)
-                            and exc.kind == 'timeout' and timeout_retries < 1):
+                            and exc.kind == 'timeout' and timeout_retries < self.sql_retries):
                         timeout_retries += 1
                         revalidate = False
                         self.w.emit(self.run, 'source.step.retry', RunStatus.EXECUTING, {
-                            **exc.public(), 'step': step.name, 'attempt': 2, 'max_attempts': 2,
-                            'retryable': True, 'retries_remaining': 1,
+                            **exc.public(), 'step': step.name, 'attempt': timeout_retries + 1,
+                            'max_attempts': self.sql_retries + 1,
+                            'retryable': True, 'retries_remaining': self.sql_retries - timeout_retries + 1, 'delay_seconds': 1,
                             'timeout_seconds': float(self.settings.get('query_timeout_seconds', 30)),
-                            'summary': '本条SQL执行超时，正在重试（第2次，共2次）',
+                            'summary': f'本条SQL执行超时，1秒后重试（第{timeout_retries + 1}次，共{self.sql_retries + 1}次）',
                         }, 'executor')
+                        await retry_sleep(1)
                         continue
                     if not repairable(exc):
                         self.failed_step(step, exc, error_stage, attempts=timeout_retries + 1)

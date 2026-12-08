@@ -188,7 +188,9 @@ async def run_agent(client, system: str, context: dict, tools: list, memory: lis
                          response_format=ToolStrategy(submission_schema, handle_errors=repair_submission if track_progress else True))
     messages = messages_from_dict(memory) if memory else []
     messages.append(HumanMessage(content=json.dumps(context, ensure_ascii=False, default=str)))
-    timeout_seconds = float(os.getenv('AGENT_TIMEOUT_SECONDS', '900'))
+    from .timeout_policy import task_timeouts
+    policy = task_timeouts()
+    timeout_seconds = policy.query_agent_seconds if policy else float(os.getenv('AGENT_TIMEOUT_SECONDS', '900'))
     request_stats = {'duration_ms': 0, 'timeouts': 0, 'retries': 0}
     original_event = model._event
     def observe(name, data):

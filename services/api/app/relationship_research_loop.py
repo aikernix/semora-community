@@ -6,7 +6,7 @@ from copy import deepcopy
 import json
 import logging
 
-from semora_agent.model import ModelRateLimitError
+from semora_agent.model import ModelRateLimitError, ModelTimeoutError, NoDeliveryError
 from .relationship_capacity import model_concurrency
 from .relationship_context import complete, relation_batches, relation_payload, request_fits
 from .relationship_failures import fatal_error, log_failure
@@ -219,7 +219,7 @@ async def run(candidates, packet_for, fetch, model, persist, progress, *, observ
                         repair_feedback = {'candidate_ids': sorted(expected), 'error_type': type(exc).__name__,
                                            'error_message': str(exc)[:1500]}
                         logging.getLogger('semora.model').info(json.dumps({'event': 'relationship.research.invalid', **diagnostic}, ensure_ascii=False))
-                        if retry == 2 or isinstance(exc, ModelRateLimitError):
+                        if retry == 2 or isinstance(exc, (ModelRateLimitError, ModelTimeoutError, NoDeliveryError)):
                             for identifier in expected:
                                 lookup[identifier]['evidence'].append({'kind':'research_gap','reason':type(exc).__name__,
                                                                       'stage':stage, 'diagnostic': diagnostic})

@@ -1147,6 +1147,19 @@ class ModelingService:
         self.source_locks: dict[str, asyncio.Lock] = {}
         self.probe_lock = asyncio.Lock()
 
+    def _schedule(self, job, operation):
+        from semora_agent.timeout_policy import bind_timeouts
+        from semora_contracts import RuntimeTimeouts
+        from .settings import settings_service
+
+        details = job.setdefault("details", {})
+        if "runtime_timeouts" not in details:
+            details["runtime_timeouts"] = settings_service.get().timeouts.model_dump()
+            self.repository.save_job(job)
+        policy = RuntimeTimeouts.model_validate(details["runtime_timeouts"])
+        with bind_timeouts(policy):
+            self.tasks[job["id"]] = asyncio.create_task(operation)
+
     def effective_tables(self, source):
         configured = self.repository.relationship_scope(source.id)
         selected = None if configured is None else set(configured)
@@ -1185,7 +1198,7 @@ class ModelingService:
         if analysis_plan is not None:
             details["analysis_plan"] = analysis_plan
         job = self.repository.create_job(datasource_id, details=details)
-        self.tasks[job["id"]] = asyncio.create_task(self._run_onboarding(job, force=force))
+        self._schedule(job, self._run_onboarding(job, force=force))
         return job
 
     def start_relationship_stage(self, datasource_id, stage, job_id=None):
@@ -1218,7 +1231,7 @@ class ModelingService:
             job = self.repository.create_job(datasource_id,details={'stage_only':True,'analysis_stage':stage,
                 'schema_hash':tables_digest(item.scan_result['tables']), 'fresh':True,
                 'effective_table_ids':effective_ids})
-        self.tasks[job['id']] = asyncio.create_task(self._run_relationship_stage(job))
+        self._schedule(job, self._run_relationship_stage(job))
         return job
 
     def relationship_stage_context(self, job):
@@ -1309,7 +1322,7 @@ class ModelingService:
         for key in ('stage_done','stage_total','stage_failed'):
             job['details'].pop(key,None)
         self._update(job, 'queued', 'resuming', 0, error=None, completed_at=None)
-        self.tasks[job_id] = asyncio.create_task(self._run_cross_source(job) if job.get('kind')=='cross_source'
+        self._schedule(job, self._run_cross_source(job) if job.get('kind')=='cross_source'
             else self._run_relationship_stage(job) if job['details'].get('stage_only')
             else self._run_onboarding(job, force=bool(job['details'].get('force'))))
         return job
@@ -1368,11 +1381,11 @@ class ModelingService:
             job.setdefault("details", {})["resume_research"] = True
             self.repository.save_job(job)
             if job.get("kind") == "cross_source":
-                self.tasks[job["id"]] = asyncio.create_task(self._run_cross_source(job))
+                self._schedule(job, self._run_cross_source(job))
             elif job.get("details", {}).get("package_only"):
-                self.tasks[job["id"]] = asyncio.create_task(self._run_package_rebuild(job))
+                self._schedule(job, self._run_package_rebuild(job))
             else:
-                self.tasks[job["id"]] = asyncio.create_task(
+                self._schedule(job,
                     self._run_onboarding(job, force=bool(job.get("details", {}).get("force")))
                 )
         # Backfill already-scanned sources without touching the business database.
@@ -1724,9 +1737,12 @@ class ModelingService:
             async def count(query):
                 query = apply_pagination(query, dialect, pagination)
                 state["metrics"]["uniqueness_queries"] = state["metrics"].get("uniqueness_queries", 0) + 1
+                from semora_agent.timeout_policy import task_timeouts
+                policy = task_timeouts()
                 result = await self.executor_request("POST", "query", json={"sql": query.sql(dialect=dialect),
                     "datasource": {"datasource_id": item.id, "type": item.type, "secret_ref": item.secret_ref},
-                    "timeout_ms": 10000, "max_rows": 1})
+                    "timeout_ms": policy.relationship_profile_seconds * 1000 if policy else 10000,
+                    "max_rows": 1})
                 return int(result["rows"][0][0]) if result['rows'] else None
 
             duplicate_count = await count(duplicates)
@@ -1895,15 +1911,20 @@ class ModelingService:
         async def progress(done, total):
             if job and not job.get("ephemeral"):
                 self._update(job, "profiling", "researching", 68 + int(30 * done / max(1, total)), details={**job.get("details", {}), "researched": done, "research_total": total, "model_calls": state["metrics"]["calls"] + state["metrics"].get("research_calls", 0)})
+        def reserve_research_request():
+            if state["metrics"]["calls"] + state["metrics"].get("research_calls", 0) >= (job or {}).get('details', {}).get('model_call_limit', int(os.getenv("RELATIONSHIP_MAX_MODEL_CALLS", "20000"))):
+                raise ValueError("model_call_budget_exhausted")
+            state["metrics"]["research_calls"] = state["metrics"].get("research_calls", 0) + 1
+            if job:
+                job.setdefault('details', {})['model_calls'] = state['metrics']['calls'] + state['metrics']['research_calls']
+            save()
         class ResearchModel:
             async def complete_json(_, system, user):
-                if state["metrics"]["calls"] + state["metrics"].get("research_calls", 0) >= (job or {}).get('details', {}).get('model_call_limit', int(os.getenv("RELATIONSHIP_MAX_MODEL_CALLS", "20000"))):
-                    raise ValueError("model_call_budget_exhausted")
-                state["metrics"]["research_calls"] = state["metrics"].get("research_calls", 0) + 1
-                if job:
-                    job.setdefault('details', {})['model_calls'] = state['metrics']['calls'] + state['metrics']['research_calls']
-                save()
-                return await structured_model.complete_json(system, user)
+                from semora_agent.timeout_policy import count_extra_requests
+
+                reserve_research_request()
+                with count_extra_requests(reserve_research_request):
+                    return await structured_model.complete_json(system, user)
         def observer(phase):
             if not discover or not job or job.get('ephemeral'):
                 return None
@@ -2268,7 +2289,7 @@ class ModelingService:
             details={"cross_scope_coverage": coverage,
                      "cross_scope_additions": previous_details.get('cross_scope_additions', {})}
         )
-        self.tasks[job["id"]] = asyncio.create_task(self._run_cross_source(job))
+        self._schedule(job, self._run_cross_source(job))
         return job
 
     async def start_package_rebuild(self, datasource_id: str):
