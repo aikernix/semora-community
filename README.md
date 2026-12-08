@@ -2,7 +2,7 @@
 
 **A self-hosted natural-language analytics workbench for relational data.**
 
-English · [简体中文](README.zh-CN.md) · [Quickstart](#quickstart) · [Demo](docs/DEMO.md)
+English · [简体中文](README.zh-CN.md) · [Quickstart](#quickstart) · [Demo](docs/DEMO.md) · [Contact](#contact)
 
 Ask Semora a business question. It uses the tables, fields, and relationships in a business domain to interpret the request, asks for clarification when needed, and runs read-only SQL. The workbench shows the results, the SQL, and an execution record.
 
@@ -139,6 +139,12 @@ npm run test:e2e
 ```
 
 Browser tests use the local console by default. Set `SEMORA_WEB_URL` to select a running test instance.
+
+## Contact
+
+Scan the QR code in WeChat to add the author.
+
+<img src="docs/images/author-wechat.jpg" alt="Author’s WeChat QR code" width="280" />
 
 ## License
 
