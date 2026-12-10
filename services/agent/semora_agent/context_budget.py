@@ -8,16 +8,23 @@ from .model import ModelError
 
 
 class ContextBudgetError(ModelError):
-    def __init__(self,stats):
+    def __init__(self, stats, message=None):
         self.stats=stats
-        super().__init__(f'上下文在无损精简后仍有 {stats["request_bytes"]} 字节，超过 {stats["limit_bytes"]} 字节预算。已保留完整需求与证据，未截断关键事实；任务需重新组织上下文，未继续调用模型。')
+        super().__init__(message or f'上下文在无损精简后仍有 {stats["request_bytes"]} 字节，超过 {stats["limit_bytes"]} 字节预算。已保留完整需求与证据，未截断关键事实；任务需重新组织上下文，未继续调用模型。')
 
 
 def encoded_size(value):
     return len(json.dumps(value, ensure_ascii=False, separators=(',', ':'), default=str).encode('utf-8'))
 
 
-def prepare_context(messages, tools, limit_bytes=None):
+def context_limit():
+    limit = min(256_000, int(os.getenv('AGENT_CONTEXT_MAX_BYTES', '256000')))
+    if limit <= 0:
+        raise ModelError('AGENT_CONTEXT_MAX_BYTES 必须大于0')
+    return limit
+
+
+def prepare_context(messages, tools, limit_bytes=None, *, enforce=True):
     original_size = encoded_size({'messages': messages, 'tools': tools})
     result = copy.deepcopy(messages)
     observations = {}
@@ -46,13 +53,14 @@ def prepare_context(messages, tools, limit_bytes=None):
     size = encoded_size({'messages': result, 'tools': tools})
     # A byte limit is deterministic across compatible providers. Do not label
     # it as an exact token count: each model has its own tokenizer.
-    limit = int(os.getenv('AGENT_CONTEXT_MAX_BYTES', '256000'))
-    if limit_bytes is not None:limit=min(limit,int(limit_bytes))
-    if limit <= 0:
-        raise ModelError('AGENT_CONTEXT_MAX_BYTES 必须大于0')
+    limit = context_limit()
+    if limit_bytes is not None:
+        limit = min(limit, int(limit_bytes))
     stats = {'original_bytes': original_size, 'request_bytes': size,
              'messages_bytes': encoded_size(result), 'tool_schema_bytes': encoded_size(tools),
              'limit_bytes': limit, 'reused_observations': repeated}
-    if size > limit:
+    if limit <= 0:
+        raise ModelError('上下文字节预算必须大于0')
+    if enforce and size > limit:
         raise ContextBudgetError(stats)
     return result, stats

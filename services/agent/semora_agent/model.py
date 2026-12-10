@@ -83,7 +83,7 @@ class StructuredModel:
         if not self.configured:
             raise ModelError("LLM 未配置")
         from .context_budget import prepare_context
-        messages,_=prepare_context([{'role':'system','content':system},{'role':'user','content':user}],[])
+        messages,_=prepare_context([{'role':'system','content':system},{'role':'user','content':user}],[],enforce=False)
         from .model_diagnostics import current_json_options
         options=current_json_options()
         body={'model':self.model,'temperature':0.3,'messages':messages}
@@ -146,12 +146,18 @@ class StructuredModel:
             body={**body,'stream':True}
             if os.getenv('LLM_STREAM_INCLUDE_USAGE','true').lower()=='true':
                 body['stream_options']={'include_usage':True}
+        from .knowledge_budget import fit_knowledge_request
+        from .knowledge_retry import single_model_attempt
+
+        body = await fit_knowledge_request(self, body, callback)
         callback=callback or (lambda *args:None)
         metadata={'model':self.model,'message_count':len(body['messages']),'tool_count':len(body.get('tools',[])),
                   'stream_requested':streaming,'request_bytes':len(json.dumps(body,ensure_ascii=False,separators=(',',':')).encode('utf-8')),
                   'request_timeout_seconds':timeout_seconds,'thinking_mode':{'true':'enabled','false':'disabled','':'provider_default'}[thinking],
                   'max_tool_argument_chars':argument_limit}
         metadata['no_delivery_seconds']=delivery_seconds
+        if single_model_attempt.get():
+            request_retries = delivery_retries = 0
         max_attempts = 1 + max(request_retries, delivery_retries)
         for attempt in range(max_attempts):
             if attempt:

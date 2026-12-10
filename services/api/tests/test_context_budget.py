@@ -42,3 +42,152 @@ def test_budget_includes_tool_schema_and_never_truncates_facts(monkeypatch):
     with pytest.raises(ModelError, match='未截断关键事实'):
         prepare_context(messages, [{'description': 'schema' * 300}])
     assert messages[0]['content'] == '必须保留的用户口径'
+
+
+def test_oversized_sql_knowledge_review_uses_bounded_transport_and_keeps_code_conflicts(monkeypatch):
+    import asyncio
+
+    import httpx
+    from test_model_requests import client_with_transport
+
+    calls = []
+    request_text = "查询正常且为四星的客户，保留已确认的客户范围"
+    knowledge = [
+        {"ref": f"noise-{i}", "content": "历史分类资料，当前客户不适用。" * 130}
+        for i in range(60)
+    ]
+    knowledge.extend([
+        {"ref": "status-1", "content": "| 01 | 正常 | 零售 |"},
+        {"ref": "status-2", "content": "| 1 | 正常 | 历史版本 |"},
+        {"ref": "grade", "content": "| 四星 | 04 |"},
+    ])
+    user = json.dumps({
+        "request": {"predicate": request_text}, "original_request": request_text,
+        "confirmed_answers": [{"scope": "零售"}], "materials": {"knowledge": knowledge},
+    }, ensure_ascii=False)
+    assert len(user.encode()) > 256_000
+
+    def response(request):
+        calls.append(request.content)
+        assert len(request.content) <= 256_000
+        payload = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        if "passages" in payload:
+            assert payload["request"]["original"] == request_text
+            value = {"exclude_ids": [
+                row["id"] for row in payload["passages"] if row["evidence"]["source"]["ref"].startswith("noise-")
+            ]}
+        else:
+            assert payload["confirmed_answers"] == [{"scope": "零售"}]
+            rows = {row["ref"]: row["content"] for row in payload["materials"]["knowledge"]}
+            assert rows["status-1"] == "| 01 | 正常 | 零售 |"
+            assert rows["status-2"] == "| 1 | 正常 | 历史版本 |"
+            assert rows["grade"] == "| 四星 | 04 |"
+            value = {"sql": "SELECT id FROM customer WHERE status = '01' AND grade = '04'"}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(value)}}]})
+
+    monkeypatch.setenv("LLM_STREAM_ENABLED", "false")
+    client = client_with_transport(monkeypatch, response)
+    output = asyncio.run(client.complete_json("生成查询", user))
+    assert "status = '01' AND grade = '04'" in output["sql"]
+    assert len(calls) > 2
+
+
+def test_final_limit_includes_transport_envelope_and_does_not_send_oversize(monkeypatch):
+    import asyncio
+
+    from test_model_requests import client_with_transport
+
+    client = client_with_transport(monkeypatch, lambda request: pytest.fail("oversized request was sent"))
+    monkeypatch.setenv("AGENT_CONTEXT_MAX_BYTES", "256000")
+    with pytest.raises(ModelError, match="未截断关键事实"):
+        asyncio.run(client.complete_json("system", "x" * 255_960))
+
+
+def test_knowledge_review_retries_only_bad_batch_and_keeps_unreviewed_evidence():
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from semora_agent.knowledge_budget import review_evidence
+
+    rows = ["normal code 01 " + "甲" * 4000, "premium code 04 " + "乙" * 4000]
+    call = AsyncMock(side_effect=[RuntimeError("unavailable"), {"exclude_ids": [99]}, {"exclude_ids": []}])
+    kept = asyncio.run(review_evidence(SimpleNamespace(complete_json=call), rows, "normal premium", []))
+    assert kept == [0, 1]
+    batches = [json.loads(args.args[1])["passages"] for args in call.await_args_list]
+    assert [[item["id"] for item in batch] for batch in batches] == [[0], [0], [1]]
+
+
+def test_relevant_passages_are_compacted_again_when_first_review_leaves_them_over_budget(monkeypatch):
+    import asyncio
+
+    import httpx
+    from test_model_requests import client_with_transport
+
+    scope = "仅适用于零售业务，历史版本独立保留"
+    background = "这是一段只介绍资料编辑过程的背景说明，与本次查询无关。" * 65
+    evidence = "\n".join(["# 零售状态", scope, "| 01 | 正常 |", background, "| 1 | 正常（历史版本） |"])
+    original = {
+        "request": "查询正常客户",
+        "confirmed_answers": [{"scope": "零售业务"}],
+        "materials": {
+            "schemas": [{"comment": "x" * 254_500}],
+            "knowledge": [{"ref": "source-status", "content": evidence}],
+        },
+    }
+    stages = []
+    events = []
+
+    def response(request):
+        assert len(request.content) <= 256_000
+        messages = json.loads(request.content)["messages"]
+        payload = json.loads(messages[-1]["content"])
+        if "passages" not in payload:
+            stages.append("final")
+            row = payload["materials"]["knowledge"][0]
+            assert row["ref"] == "source-status"
+            assert row["content"].splitlines() == [
+                "# 零售状态", scope, "| 01 | 正常 |", "| 1 | 正常（历史版本） |",
+            ]
+            assert payload["materials"]["schemas"] == original["materials"]["schemas"]
+            assert payload["confirmed_answers"] == original["confirmed_answers"]
+            value = {"sql": "SELECT id FROM customer WHERE status = '01'"}
+        elif "原文行" not in messages[0]["content"]:
+            stages.append("passages")
+            value = {"exclude_ids": []}
+        else:
+            stages.append("lines")
+            assert [row["evidence"]["line"] for row in payload["passages"]] == [background]
+            value = {"exclude_ids": [99]} if stages.count("lines") == 1 else {"exclude_ids": [0]}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(value)}}]})
+
+    monkeypatch.setenv("LLM_STREAM_ENABLED", "false")
+    monkeypatch.setenv("AGENT_CONTEXT_MAX_BYTES", "256000")
+    client = client_with_transport(monkeypatch, response)
+    output = asyncio.run(client.complete_json(
+        "生成查询", json.dumps(original, ensure_ascii=False),
+        on_request_event=lambda name, data: events.append((name, data)),
+    ))
+    assert stages == ["passages", "lines", "lines", "final"]
+    assert "status = '01'" in output["sql"]
+    assert any(name == "agent.context.knowledge_line_compacted" for name, _ in events)
+    assert background in original["materials"]["knowledge"][0]["content"]
+
+
+def test_line_review_retries_then_preserves_original_text_of_failed_batch():
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from semora_agent.knowledge_budget import compact_evidence_lines
+
+    keep = "原文定义必须完整保留" * 430
+    removable = "与查询无关的资料编辑背景" * 430
+    message = f"# 状态\r\n{keep}  \r\n\r\n| 01 | 正常 |\r\n{removable}\n| 04 | 关闭 |  \r\n"
+    parts = [message]
+    model = SimpleNamespace(complete_json=AsyncMock(side_effect=[
+        RuntimeError("unavailable"), RuntimeError("still unavailable"), {"exclude_ids": [1]},
+    ]))
+    asyncio.run(compact_evidence_lines(model, [({}, {"ref": "kb"}, (), parts)], "查询状态", []))
+    assert model.complete_json.await_count == 3
+    assert parts == [message.replace(removable + "\n", "")]

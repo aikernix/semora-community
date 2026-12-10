@@ -127,7 +127,7 @@ def native_harness(monkeypatch,*,questions=None,program=None):
     model=SimpleNamespace(configured=True,complete_messages=AsyncMock(),
                           complete_json=AsyncMock(return_value=deepcopy(program)))
     w.model=model
-    async def prepare(workflow,run,question,ontology,scope):
+    async def prepare(workflow,run,question,ontology,scope,*,knowledge_pages=None):
         objects=[{'object':{**deepcopy(o),'dataSourceId':o.get('dataSourceId') or ontology['dataSourceId']}}
                  for o in ontology['objects']]
         value={'packet':{'objects':objects,

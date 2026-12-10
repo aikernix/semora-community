@@ -63,9 +63,11 @@ def compact_sql_input(payload):
         result['function_profiles']=shared
         result['function_profile_guide']='function_profile_ref引用function_profiles中的完整函数能力；各数据源的features仍独立生效。'
     packet=result.get('materials',{})
-    if isinstance(packet,dict) and not packet.get('knowledge'):
-        packet.pop('knowledge_retrieval',None)
-        packet.pop('knowledge_keywords',None)
+    if isinstance(packet,dict):
+        for key in ('knowledge_retrieval', 'knowledge_candidates', 'knowledge_candidates_remaining'):
+            packet.pop(key,None)
+        if not packet.get('knowledge'):
+            packet.pop('knowledge_keywords',None)
     for key in ('request','confirmed_requirement'):
         request=result.get(key)
         if not isinstance(request,dict):continue

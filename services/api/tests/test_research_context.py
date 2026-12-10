@@ -24,10 +24,10 @@ def test_keyword_requests_are_independent_and_knowledge_failure_does_not_block(m
     run=QueryRun(session_id=session.id,domain='test',question='Query totals')
     _,ont=asyncio.run(w.snapshot_loader('test'));ont['knowledgeBaseIds']=['kb']
     w.model=SimpleNamespace(complete_json=AsyncMock(return_value={'knowledge_keywords':['total','status','total']}))
-    search=AsyncMock(side_effect=[RuntimeError('offline'),[]])
+    search=AsyncMock(side_effect=[RuntimeError('offline'),RuntimeError('offline'),[]])
     monkeypatch.setattr(prepared_context.knowledge_service,'_wiki_search',search)
     saved=asyncio.run(prepared_context.prepare_context(w,run,run.question,ont,{}))
-    assert [c.args for c in search.await_args_list]==[('kb','total'),('kb','status')]
+    assert [c.args for c in search.await_args_list]==[('kb','total'),('kb','total'),('kb','status')]
     assert saved['packet']['selected_objects']==['item']
     assert saved['packet']['knowledge']==[]
     assert 'knowledge_warning' in saved['packet']
@@ -173,3 +173,38 @@ def test_source_readback_survives_isolated_sql_role_context(monkeypatch):
     assert material(run)['knowledge'][0]['content']=='Only confirmed entries count.'
     refs=run.agent_memory['model_evidence_refs'][-1]
     assert any({'document_id':'doc','chunk_id':'c1'} in ref.get('source_refs',[]) for ref in refs.values())
+
+
+def test_knowledge_tool_pages_large_codebook_without_refetching_or_cutting_rows(monkeypatch):
+    from helpers import harness
+    from semora_agent.context_budget import encoded_size
+
+    workflow, session, *_ = harness(monkeypatch)
+    run = QueryRun(session_id=session.id, domain="test", question="核对状态")
+    run.agent_memory["knowledge_discovery"] = [{"kb_id": "kb", "kind": "source", "ref": "doc"}]
+    rows = [f"| {i:04} | 状态{i} |" for i in range(900)]
+    chunk = {
+        "id": "c1",
+        "content": "# 状态\n| 代码 | 含义 |\n| --- | --- |\n" + "\n".join(rows),
+    }
+    upstream = AsyncMock(return_value=([chunk, chunk], {}))
+    toolkit = ResearchTools(
+        workflow, run, {"knowledgeBaseIds": ["kb"]}, {},
+        knowledge_provider=SimpleNamespace(provider="weknora", _request=upstream),
+    )
+    toolkit.context_state = {"packet": {"knowledge": [], "knowledge_keywords": ["状态"]}}
+
+    async def scenario():
+        read_source = toolkit.knowledge_tools()[2]
+        part, results = 1, []
+        while part:
+            result = await read_source("doc", part=part, reason="核对状态码")
+            assert encoded_size(result) <= 8_000
+            results.extend(item["content"] for item in result["chunks"])
+            part = result["next_part"]
+        return "\n".join(results)
+
+    readback = asyncio.run(scenario())
+    assert upstream.await_count == 1
+    assert all(readback.count(row) == 1 for row in rows)
+    assert "| 0000 | 状态0 |" in readback and "| 0899 | 状态899 |" in readback

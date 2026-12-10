@@ -17,7 +17,8 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 
 from .model import ModelError, PlanValidationError
-from .context_budget import prepare_context,ContextBudgetError
+from .context_budget import prepare_context
+from .knowledge_budget import fit_knowledge_request
 from .model_diagnostics import PublicOutputLimitError
 from .progress import ProgressBudget, NoProgressError
 from .tool_protocol import parse_calls,tool_name,ToolProtocolError
@@ -98,12 +99,18 @@ class ToolCallingModel(BaseChatModel):
             request_tools=[t for t in request_tools if t['function']['name']=='AgentSubmission']
             choice={'type':'function','function':{'name':'AgentSubmission'}}
             messages=[*messages,HumanMessage(content=FINAL_DELIVERY)]
-        try:
-            request_messages, context_stats = prepare_context(convert_to_openai_messages(messages), request_tools)
-        except ContextBudgetError as exc:
-            self._event('agent.context.exceeded',{**exc.stats,'summary':'请求超过上下文预算，尚未发起模型HTTP请求'})
-            raise
-        self._event('agent.context.prepared', {**context_stats, 'summary': '已无损精简上下文，完整保留需求、约束和证据；重复工具结果引用原文'})
+        request_messages, context_stats = prepare_context(
+            convert_to_openai_messages(messages), request_tools, enforce=False
+        )
+        self._event('agent.context.prepared', {**context_stats, 'summary': '已整理本轮上下文，重复工具结果引用原文'})
+        # The transport checks the full body again, including provider options.
+        if context_stats["request_bytes"] > context_stats["limit_bytes"]:
+            request = await fit_knowledge_request(
+                self._client, {"messages": request_messages, "tools": request_tools}, self._event
+            )
+            request_messages = request["messages"]
+            if self._task_guard:
+                self._task_guard()
         try:
             options = {'max_tool_argument_chars': self._argument_limit} if self._argument_limit else {}
             raw = await self._client.complete_messages(request_messages, request_tools, tool_choice=choice, parallel_tool_calls=False, on_request_event=self._event, **options)

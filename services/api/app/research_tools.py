@@ -10,13 +10,16 @@ from uuid import uuid4
 
 from langchain_core.tools import StructuredTool
 from pydantic import Field, create_model
+from semora_agent.context_budget import encoded_size
+from semora_agent.knowledge_budget import KNOWLEDGE_BYTES, READ_BYTES, evidence_batches
+from semora_agent.knowledge_retry import retry_knowledge_step
 from semora_agent.model import TaskSupersededError
 from semora_agent.model_diagnostics import debug_payload
 from semora_contracts import KnowledgeResearchResult, KnowledgeResearchStep
 
 from .knowledge import knowledge_service
 from .prepared_context import supplement_context
-from .knowledge_retrieval import knowledge_excerpt
+from .knowledge_passages import passage_pages
 
 
 class ResearchTools:
@@ -29,6 +32,9 @@ class ResearchTools:
         self.phase = ""
         self.phase_id = self.iteration = self.role_iteration = None
         self.value_probes = {}
+        self.knowledge_pages = {}
+        self.source_pages = {}
+        self.knowledge_searches = {}
         self.value_probe_lock = asyncio.Lock()
 
     def start_phase(self, label):
@@ -147,13 +153,18 @@ class ResearchTools:
                 result = {**result, "prepared_context": model_material(result["prepared_context"])}
             return result
 
-        async def read_evidence() -> dict:
-            """读取本次需求已取得的知识证据，不重新检索。"""
+        async def read_evidence(part: Annotated[int, Field(ge=1)] = 1) -> dict:
+            """按 next_part 分批读取本次已取得的知识证据，不重新检索。"""
             from .model_context import project_knowledge
-
-            return project_knowledge(
+            projected = project_knowledge(
                 {"evidence": [e.model_dump(mode="json") for e in self.run.evidence]}, self.run
-            )
+            )["evidence"]
+            by_ref = {item["ref"]: item for item in projected}
+            batches = list(evidence_batches(by_ref.values(), READ_BYTES - 256))
+            return {
+                "evidence": batches[part - 1] if part <= len(batches) else [],
+                "next_part": part + 1 if part < len(batches) else None,
+            }
 
         functions = [request_context]
         if self.context_state and self.context_state["packet"].get("schemas"):
@@ -201,27 +212,31 @@ class ResearchTools:
             return result
 
     def remember_page(self, kb_id, page):
-        """Make newly retrieved knowledge available to the following SQL role."""
+        """Keep complete cited excerpts for later SQL generation, within its budget."""
         if self.context_state is None:
-            return
+            return False
         knowledge = self.context_state["packet"].setdefault("knowledge", [])
-        if any(
-            k.get("knowledge_base_id") == kb_id and k.get("slug") == page.get("slug")
-            for k in knowledge
-        ):
-            return
-        knowledge.append(
-            {
-                "knowledge_base_id": kb_id,
-                "slug": page.get("slug"),
-                "title": page.get("title"),
-                **knowledge_excerpt(
-                    page.get("content") or page.get("summary"),
-                    self.context_state["packet"].get("knowledge_keywords", []),
-                ),
-                "source_refs": page.get("source_refs") or [],
-            }
-        )
+        item = {
+            "knowledge_base_id": kb_id, "slug": page["slug"], "title": page.get("title"),
+            "content": page["content"], "excerpted": page.get("excerpted", True),
+            "read_more": page.get("read_more"), "source_refs": page.get("source_refs") or [],
+            "revision": page.get("revision"),
+        }
+        if any(k.get("knowledge_base_id") == kb_id and k["slug"] == item["slug"]
+               and k.get("content") == item["content"] for k in knowledge):
+            return True
+        wire = [
+            {k: row[k] for k in ("slug", "title", "content", "read_more") if k in row}
+            for row in [*knowledge, item]
+        ]
+        if encoded_size(wire) > KNOWLEDGE_BYTES:
+            self.context_state["packet"]["knowledge_warning"] = (
+                "部分已读资料超出知识预算；SQL 应使用需求阶段已确认的准确编码和引用，"
+                "仍缺关键证据时请说明具体条件"
+            )
+            return False
+        knowledge.append(item)
+        return True
 
     def knowledge_tools(self):
         kb_ids = self.ontology.get("knowledgeBaseIds") or []
@@ -308,7 +323,20 @@ class ResearchTools:
                 }
             # Escape regex syntax: this Agent tool exposes literal keyword
             # search, not the upstream's raw regular-expression API.
-            rows = await self.knowledge_provider._wiki_search(kb_id, re.escape(keyword), limit=8)
+            key = (kb_id, keyword.casefold())
+            if key not in self.knowledge_searches:
+                raw = await retry_knowledge_step(
+                    "wiki_search",
+                    lambda: self.knowledge_provider._wiki_search(kb_id, re.escape(keyword), limit=8),
+                )
+                self.knowledge_searches[key] = None if raw is None else list({
+                    row["slug"]: row for row in raw if row.get("slug")
+                }.values())
+            rows = self.knowledge_searches[key]
+            if rows is None:
+                message = "此关键词检索重试后仍失败，已保留其他证据"
+                research_step("search_wiki", message)
+                return {"available": False, "message": message}
             for row in rows:
                 remember(kb_id, "page", row.get("slug"))
             message = f"检索“{keyword}”：返回 {len(rows)} 个 Wiki 页面。"
@@ -319,25 +347,27 @@ class ResearchTools:
             if len(rows) == 8:
                 message += "已达到本次返回上限，8 不是全库命中总数；需要时换更具体的关键词。"
             research_step("search_wiki", message)
-            return {
-                "keyword": keyword,
-                "count": len(rows),
-                "limit": 8,
-                "possibly_truncated": len(rows) == 8,
-                "message": message,
-                "pages": [
-                    {
-                        "slug": r.get("slug"),
-                        "title": r.get("title"),
-                        "summary": str(r.get("summary") or r.get("content") or "")[:600],
-                    }
-                    for r in rows
-                ],
+            result = {
+                "keyword": keyword, "count": len(rows), "limit": 8,
+                "possibly_truncated": len(rows) == 8, "message": message, "pages": [],
             }
+            for row in rows:
+                proposed = {
+                    "slug": row.get("slug"), "title": row.get("title"),
+                    "summary": str(row.get("summary") or row.get("content") or "")[:600],
+                }
+                result["pages"].append(proposed)
+                if encoded_size(result) > READ_BYTES:
+                    proposed.pop("summary")
+                if encoded_size(result) > READ_BYTES:
+                    result["pages"].pop()
+                    result["possibly_truncated"] = True
+            return result
 
         async def read_wiki(
             slug: str,
             kb_id: str = "",
+            part: Annotated[int, Field(ge=1, description="按 next_part 续读")] = 1,
             reason: Annotated[
                 str, Field(description="需要通过该页面补齐的具体信息及其对查询的影响。")
             ] = "",
@@ -351,7 +381,16 @@ class ResearchTools:
                 return missing
             if not allowed(kb_id, "page", slug):
                 return {"available": False, "message": "该页面尚未被检索发现，请先搜索入口"}
-            page = await self.knowledge_provider._wiki_page(kb_id, slug)
+            key = (kb_id, slug)
+            if key not in self.knowledge_pages:
+                self.knowledge_pages[key] = await retry_knowledge_step(
+                    "wiki_read_page", lambda: self.knowledge_provider._wiki_page(kb_id, slug),
+                )
+            page = self.knowledge_pages[key]
+            if page is None:
+                message = "该 Wiki 页面重试后仍无法读取，已保留其他证据"
+                research_step("read_wiki", message)
+                return {"available": False, "message": message}
             links = (page.get("out_links") or []) + (page.get("in_links") or [])
             for link in links:
                 remember(kb_id, "page", link.get("slug") if isinstance(link, dict) else link)
@@ -359,7 +398,6 @@ class ResearchTools:
                 if isinstance(source, str):
                     remember(kb_id, "source", source)
             page = {**page, "slug": page.get("slug") or slug}
-            self.remember_page(kb_id, page)
             evidence = self.knowledge_provider._page_evidence(kb_id, page)
             if not any(
                 e.knowledge_base_id == kb_id and e.locator == evidence.locator
@@ -367,20 +405,40 @@ class ResearchTools:
             ):
                 self.run.evidence.append(evidence)
             research_step("read_wiki", f"阅读 {evidence.title}，取得来源和关联页面")
-            return {
-                "page": {
-                    "slug": slug,
-                    "title": page.get("title"),
-                    "content": str(page.get("content") or "")[:8000],
-                    "links": links[:30],
-                    "source_refs": page.get("source_refs") or [],
-                }
+            keywords = self.context_state["packet"].get("knowledge_keywords", []) if self.context_state else []
+            # Keep pagination stable over a given Wiki page, even when the follow-up reason changes.
+            passages, oversized = passage_pages(page.get("content") or page.get("summary"), keywords, READ_BYTES - 1024)
+            result = {
+                "links": [], "source_refs": [],
+                "next_part": part + 1 if part < len(passages) else None,
+                "oversized_passage": oversized,
             }
+            if part > len(passages):
+                result.update(available=False, message="该片段不可用。若仍缺关键取值，请回读可用原文或标明缺口")
+            else:
+                content = passages[part - 1]
+                self.remember_page(kb_id, {
+                    **page, "slug": slug, "content": content, "revision": evidence.revision,
+                    "read_more": {"knowledge_base_id": kb_id, "slug": slug, "part": part},
+                })
+                result["page"] = {
+                    "slug": slug, "title": page.get("title"), "content": content,
+                    "revision": evidence.revision, "knowledge_base_id": kb_id,
+                }
+            for key, refs in (("source_refs", page.get("source_refs") or []), ("links", links)):
+                for ref in refs:
+                    ref = ref.get("slug") if isinstance(ref, dict) else ref
+                    if isinstance(ref, str) and ref not in result[key]:
+                        result[key].append(ref)
+                        if encoded_size(result) > READ_BYTES:
+                            result[key].pop()
+            return result
 
         async def read_source(
             document_id: str,
             kb_id: str = "",
             page: int = 1,
+            part: Annotated[int, Field(ge=1, description="按 next_part 续读同一页")] = 1,
             reason: Annotated[
                 str, Field(description="必须核实的定义、条件或冲突及其对查询的影响。")
             ] = "",
@@ -394,36 +452,52 @@ class ResearchTools:
                 return missing
             if not allowed(kb_id, "source", document_id):
                 return {"available": False, "message": "原文没有出现在已读取的证据引用中，不能访问"}
-            chunks, _ = await self.knowledge_provider._request(
-                "GET",
-                f"/chunks/{quote(document_id, safe='')}",
-                params={"page": max(1, min(page, 20)), "page_size": 10},
-            )
-            if self.context_state is not None and isinstance(chunks, list):
-                self.remember_page(
-                    kb_id,
-                    {
-                        "slug": f"source:{document_id}:{page}",
-                        "title": f"原文 {document_id} · 第 {page} 页",
-                        "content": "\n\n".join(
-                            str(c.get("content") or "") for c in chunks if isinstance(c, dict)
-                        ),
-                        "source_refs": [
-                            {"document_id": document_id, "chunk_id": c.get("id")}
-                            for c in chunks
-                            if isinstance(c, dict)
-                        ],
-                    },
+            page = max(1, min(page, 20))
+            key = (kb_id, document_id, page)
+            if key not in self.source_pages:
+                response = await retry_knowledge_step(
+                    "read_source_page",
+                    lambda: self.knowledge_provider._request(
+                        "GET", f"/chunks/{quote(document_id, safe='')}",
+                        params={"page": page, "page_size": 10},
+                    ),
                 )
+                self.source_pages[key] = None if response is None else (
+                    response[0] if isinstance(response[0], list) else []
+                )
+            if self.source_pages[key] is None:
+                message = "该页原文重试后仍无法读取，已保留其他证据"
+                research_step("read_source", message)
+                return {"available": False, "message": message, "chunks": []}
+            keywords = self.context_state["packet"].get("knowledge_keywords", []) if self.context_state else []
+            rows, seen = [], set()
+            oversized = False
+            for chunk in self.source_pages[key]:
+                if not isinstance(chunk, dict):
+                    continue
+                passages, skipped = passage_pages(chunk.get("content"), keywords, READ_BYTES - 1536)
+                oversized |= skipped
+                for content in passages:
+                    signature = (chunk.get("id"), content)
+                    if signature not in seen:
+                        seen.add(signature)
+                        rows.append({"id": chunk.get("id"), "content": content})
+            batches = list(evidence_batches(rows, READ_BYTES - 1024))
+            if part > len(batches):
+                return {"chunks": [], "oversized_passage": oversized,
+                        "message": "该片段不可用。关键取值未核实时请标明缺口"}
+            batch = batches[part - 1]
+            self.remember_page(kb_id, {
+                "slug": f"source:{document_id}:{page}:{part}", "title": f"原文 · 第 {page} 页",
+                "content": "\n\n".join(row["content"] for row in batch),
+                "source_refs": [{"document_id": document_id, "chunk_id": row["id"]} for row in batch],
+                "read_more": {"knowledge_base_id": kb_id, "document_id": document_id, "page": page, "part": part},
+            })
             research_step("read_source", f"回溯文档 {document_id} 第 {page} 页分块")
             return {
-                "chunks": [
-                    {"id": r.get("id"), "content": str(r.get("content") or "")[:3000]}
-                    for r in chunks
-                    if isinstance(r, dict)
-                ]
-                if isinstance(chunks, list)
-                else []
+                "chunks": batch, "knowledge_base_id": kb_id, "document_id": document_id, "page": page,
+                "next_part": part + 1 if part < len(batches) else None,
+                "oversized_passage": oversized,
             }
 
         return [search_wiki, read_wiki, read_source]

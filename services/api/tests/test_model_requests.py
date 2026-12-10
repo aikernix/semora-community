@@ -417,3 +417,22 @@ def test_timeout_retry_uses_bound_snapshot_and_counts_extra_attempts(monkeypatch
     timeout = next(value for name, value in events if name == "agent.request.timeout")
     assert timeout["timeout_seconds"] == getattr(selected, timeout_field)
     assert timeout["retries_remaining"] == 1
+
+
+def test_knowledge_step_owns_transport_retry_count(monkeypatch):
+    from semora_agent.knowledge_retry import retry_knowledge_step
+
+    calls = []
+
+    def response(request):
+        calls.append(request)
+        raise httpx.ReadTimeout("slow", request=request)
+
+    monkeypatch.setenv("LLM_STREAM_ENABLED", "false")
+    model = client_with_transport(monkeypatch, response)
+    model.request_retries = 2
+    outcome = asyncio.run(retry_knowledge_step(
+        "review_evidence", lambda: model.complete_json("review", "evidence"), model_call=True,
+    ))
+    assert outcome is None
+    assert len(calls) == 2

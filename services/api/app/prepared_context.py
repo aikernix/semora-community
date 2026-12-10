@@ -9,7 +9,7 @@ from .agent_context import compact_definition
 from .datasources import datasource_service
 from .knowledge import knowledge_service
 from .knowledge_retrieval import retrieve_knowledge
-from .knowledge_retrieval import knowledge_excerpt as knowledge_excerpt
+from .knowledge_passages import knowledge_excerpt as knowledge_excerpt
 from .run_state import binding, digest
 from .ontology_paths import connect_objects
 
@@ -131,7 +131,7 @@ def input_binding(run, ontology, scope):
             scans[source_id] = "not_registered"
     return digest(
         {
-            "context_protocol": 11,
+            "context_protocol": 12,
             "binding": binding(run, ontology, scope),
             "question": run.question,
             "answers": facts,
@@ -309,7 +309,7 @@ def context_packet(workflow, run, ontology, names):
     }
 
 
-async def prepare_context(workflow, run, question, ontology, scope):
+async def prepare_context(workflow, run, question, ontology, scope, *, knowledge_pages=None):
     key = input_binding(run, ontology, scope)
     saved = (run.agent_memory.get("prepared_context") or [{}])[-1]
     if saved.get("binding") == key:
@@ -351,6 +351,8 @@ async def prepare_context(workflow, run, question, ontology, scope):
         },
         "context_service",
     )
+    from .model_context import project_knowledge
+
     selection = ContextSelection(objects=list(available)) if len(available) <= 1 else None
     if selection is None:
         raw = await workflow.model.complete_json(
@@ -359,7 +361,7 @@ async def prepare_context(workflow, run, question, ontology, scope):
                 {
                     "request": question,
                     "confirmed_answers": facts,
-                    "knowledge": packet["knowledge"],
+                    "knowledge": project_knowledge({"knowledge": packet["knowledge"]}, run)["knowledge"],
                     "object_catalog": [
                         {k: o.get(k) for k in ("name", "label", "description", "primaryKey")}
                         for o in catalog.values()
@@ -401,6 +403,8 @@ async def prepare_context(workflow, run, question, ontology, scope):
         raise ValueError("上下文选择包含未发布或未授权对象，已停止准备")
     packet = {**context_packet(workflow, run, ontology, selection.objects), **packet}
     saved = {"binding": key, "packet": packet, "supplements": 0}
+    if knowledge_pages is not None:
+        knowledge_pages.update(retrieval.pages)
     run.agent_memory["prepared_context"] = [saved]
     workflow.emit(
         run,

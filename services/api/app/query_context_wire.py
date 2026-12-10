@@ -26,7 +26,10 @@ def _pack(value):
             return {"$columns": headers, "$rows": rows}
         return [_pack(v) for v in value]
     if isinstance(value, dict):
-        packed = {k: _pack(v) for k, v in value.items()}
+        packed = {
+            k: [_pack(row) for row in v] if k in {"knowledge", "evidence"} and isinstance(v, list) else _pack(v)
+            for k, v in value.items()
+        }
         if set(value) in ({"$columns", "$rows"}, {"$literal"}):
             return {"$literal": packed}
         return packed

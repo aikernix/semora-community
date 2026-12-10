@@ -188,7 +188,7 @@ def test_authoring_continues_with_refreshed_context_without_selecting_again(setu
     s = setup
     monkeypatch.setattr(database_routes, 'modeling_service', s.service)
     s.saved['packet'].update(prepared_context.context_packet(s.workflow, s.run, s.ontology, ['roots', 'details']))
-    async def prepare(*args):
+    async def prepare(*args, **kwargs):
         s.run.agent_memory['prepared_context'] = [s.saved]
         return s.saved
     select = AsyncMock(side_effect=prepare)

@@ -58,13 +58,13 @@ def test_keywords_are_unique_bounded_and_literal(monkeypatch):
     assert model.complete_json.await_count == 1
 
 
-def test_keyword_model_failure_falls_back_without_a_react_loop(monkeypatch):
+def test_keyword_model_failure_retries_once_then_falls_back(monkeypatch):
     client, model, requests = setup_retrieval(monkeypatch)
     model.complete_json.side_effect = RuntimeError('model unavailable')
     result = asyncio.run(client.research('对象 状态', ['kb-a']))
     assert [q for path, q in requests if path.endswith('/search')] == ['对象', '状态']
     assert len(result.evidence) == 2
-    assert model.complete_json.await_count == 1
+    assert model.complete_json.await_count == 2
     assert any(s.kind == 'fallback' for s in result.steps)
 
 
@@ -81,7 +81,7 @@ def test_reading_is_capped_and_never_guesses_identifiers(monkeypatch):
 
 def test_no_hits_and_service_errors_return_inspectable_status(monkeypatch):
     client, _, _ = setup_retrieval(monkeypatch)
-    client._wiki_search = AsyncMock(side_effect=[RuntimeError('offline'), []])
+    client._wiki_search = AsyncMock(side_effect=[RuntimeError('offline'), RuntimeError('offline'), []])
     result = asyncio.run(client.research('统计对象', ['kb-a']))
     assert result.evidence == []
     assert '未取得可用页面' in result.answer
@@ -114,3 +114,55 @@ def test_workbench_delegates_to_the_shared_service(monkeypatch):
     shared.assert_awaited_once()
     assert prepared['packet']['knowledge_keywords'] == ['对象', '状态']
     assert len(run.evidence) == 2 and run.agent_memory['knowledge_discovery']
+
+
+def test_repeated_codebooks_are_read_once_and_each_condition_keeps_original_codes(monkeypatch):
+    client, model, _ = setup_retrieval(monkeypatch, ["客户", "状态", "等级"])
+    catalog = [{"slug": "common", "title": "客户码表"}] * 60
+    client._wiki_search = AsyncMock(side_effect=[
+        catalog,
+        [*catalog, {"slug": "status", "title": "状态"}],
+        [*catalog, {"slug": "grade", "title": "等级"}],
+    ])
+    other_codes = "\n".join(f"| X{i:04} | 历史类别{i} |" for i in range(670))
+    documents = {
+        "common": "# 客户\n客户编号定义",
+        "status": f"# 状态\n| 码值 | 含义 |\n| --- | --- |\n{other_codes}\n| 01 | 正常 |",
+        "grade": "# 等级\n| 标签 | 值 |\n| --- | --- |\n| 四星 | 04 |\n| 五星 | 05 |",
+    }
+    client._wiki_page = AsyncMock(side_effect=lambda kb, slug: {
+        "slug": slug, "title": slug, "content": documents[slug], "version": 2,
+    })
+    reviews = []
+
+    async def respond(prompt, user):
+        payload = json.loads(user)
+        if "passages" not in payload:
+            return {"knowledge_keywords": ["客户", "状态", "等级"]}
+        reviews.append(payload)
+        return {"exclude_ids": [row["id"] for row in payload["passages"] if "正常" not in row["evidence"]]}
+
+    model.complete_json.side_effect = respond
+    answer = asyncio.run(retrieve_knowledge(model, "查正常的四星和五星客户", ["kb"], client=client))
+    assert client._wiki_page.await_count == 3
+    assert len({call.args for call in client._wiki_page.await_args_list}) == 3
+    assert len(reviews) > 1
+    text = "\n".join(row["content"] for row in answer.packet["knowledge"])
+    assert "| 01 | 正常 |" in text
+    assert "| 四星 | 04 |" in text and "| 五星 | 05 |" in text
+    assert "| 码值 | 含义 |" in text and "| 标签 | 值 |" in text
+    assert len(text.encode()) < 12_000
+
+
+def test_failed_wiki_page_is_skipped_after_one_retry_and_later_pages_are_kept(monkeypatch):
+    client, model, _ = setup_retrieval(monkeypatch)
+    client._wiki_search = AsyncMock(return_value=[{"slug": "broken"}, {"slug": "available"}])
+    client._wiki_page = AsyncMock(side_effect=[
+        RuntimeError("broken"), RuntimeError("still broken"),
+        {"slug": "available", "content": "状态编码 01 表示正常"},
+    ])
+    result = asyncio.run(retrieve_knowledge(model, "对象 状态", ["kb"], client=client))
+    assert [args.args[1] for args in client._wiki_page.await_args_list] == ["broken", "broken", "available"]
+    assert result.packet["knowledge"][0]["content"] == "状态编码 01 表示正常"
+    assert result.pages[("kb", "broken")] is None
+    assert any(step.status == "unavailable" for step in result.steps)

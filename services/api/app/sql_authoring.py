@@ -303,7 +303,8 @@ async def analyse(workflow, run, question, ontology, scope):
     from .prepared_context import confirmed_fact_context
 
     confirmed_fact_context(workflow, run)
-    saved = await prepare_context(workflow, run, question, ontology, scope)
+    knowledge_pages = {}
+    saved = await prepare_context(workflow, run, question, ontology, scope, knowledge_pages=knowledge_pages)
     # Root dataSourceId is inherited by objects in single-source domains.
     for obj in saved["packet"].get("objects", []):
         obj["object"].setdefault("dataSourceId", ontology.get("dataSourceId", ""))
@@ -339,6 +340,7 @@ async def analyse(workflow, run, question, ontology, scope):
         toolkit = ResearchTools(workflow, run, ontology, scope)
         toolkit.start_phase("需求理解与口径确认")
         toolkit.context_state = saved
+        toolkit.knowledge_pages = knowledge_pages
 
         def guard():
             if revision(run) != initial:
@@ -359,6 +361,12 @@ async def analyse(workflow, run, question, ontology, scope):
             for o in bounded_catalog.values()
         ]
         task["knowledge_base_ids"] = ontology.get("knowledgeBaseIds", [])
+        if task["knowledge_base_ids"]:
+            task["knowledge_evidence_requirements"] = (
+                "逐项核实影响查询的业务定义和编码。将原始编码按原类型写入 logical_plan.filters.value，保留适用范围和依据。"
+                "只有证据不足时补读候选或按 next_part 续读。"
+                "仍缺关键编码时明确指出对应条件，禁止猜测、合并冲突或省略该条件。"
+            )
         submission = create_model(
             "AgentSubmission", __base__=AgentSubmission, payload=(Understanding, ...)
         )
