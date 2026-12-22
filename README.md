@@ -26,22 +26,24 @@ Semora 将关系型数据库的表结构、字段编码和企业知识整合为�
 
 ## 系统架构
 
-```mermaid
-flowchart TD
-    U["业务用户"] --> W["查询工作台与管理界面"]
-    W -->|HTTP / SSE| A["API · 需求澄清与查询编排"]
-    A --> O["本体服务 · 业务域和关联"]
-    A --> E["SQL 执行器 · 元数据扫描和只读查询"]
-    A --> M["模型服务"]
-    A -.-> K["可选的 WeKnora 知识库"]
-    E --> D[("业务数据源 · 原生协议和 JDBC")]
-    A --> Q["DuckDB · 查询内计算"]
-    A --> P[("平台状态 · 元数据和查询历史")]
-    O --> P
-    A --> R[("关联分析恢复卷")]
-```
+Semora 以**业务域**组织查询上下文。业务本体描述数据之间的关系，数据字典解释字段取值，知识中心提供指标定义和统计规则。智能编排层结合这些依据生成并复核 SQL，查询执行层负责只读访问和跨源计算。
 
-Web 使用 Vue 3、TypeScript 和 TDesign。API 使用 FastAPI 与 LangGraph 编排流程，SQLGlot 负责 SQL 校验和方言转换。Go 本体服务管理业务域，Python 执行器与 Java JDBC Worker 负责访问业务库。平台状态存储保存元数据、查询历史和流程检查点，关联分析的恢复文件另存于独立卷。
+[![Semora 五层架构，依次为应用交互层、智能编排层、业务语义层、查询执行层和基础设施层](docs/images/semora-architecture.svg)](docs/images/semora-architecture.svg)
+
+<details>
+<summary>查看各层的技术实现与部署方式</summary>
+
+| 架构层 | 技术实现 |
+| :--- | :--- |
+| 应用交互层 | Vue 3、TypeScript 和 TDesign 构建统一工作台。前端通过 HTTP 调用 API，通过 SSE 接收任务进度。 |
+| 智能编排层 | FastAPI 与 LangGraph 协调需求理解、资料检索、口径澄清、SQL 生成与复核，保留流程检查点。 |
+| 业务语义层 | Go 本体服务管理业务域、对象和关联。数据字典按数据源与字段提供编码依据，知识中心按业务域绑定的知识库检索文档。 |
+| 查询执行层 | SQLGlot 校验 SQL 并转换方言。Python 执行器通过原生协议或 Java JDBC Worker 访问业务库，DuckDB 在单次查询内处理跨源结果。 |
+| 基础设施层 | PostgreSQL 保存平台元数据、查询历史和流程检查点，关联分析的恢复文件使用独立卷。模型服务通过兼容 OpenAI 的接口接入。 |
+
+**知识中心**集成在 Semora 工作台中。配套的 `semora-knowledge` 服务基于 [WeKnora](https://github.com/Tencent/WeKnora) 构建，复用系统模型，配合文档解析器和 Redis 处理知识任务。配套部署时，平台与知识服务共用一个 PostgreSQL 实例，分别使用独立数据库。也可以[连接已有知识服务](deploy/knowledge/README.md#连接已有-weknora)，沿用该实例的模型与索引配置。
+
+</details>
 
 ## 快速启动
 
@@ -49,7 +51,7 @@ Web 使用 Vue 3、TypeScript 和 TDesign。API 使用 FastAPI 与 LangGraph 编
 
 需要 Docker Engine 或 Docker Desktop，以及 Docker Compose v2。以下步骤适用于本地体验，默认关闭认证。请在隔离网络中运行，部署到共享环境前请配置认证、访问范围并更换示例凭据。
 
-默认安装可独立问数。需要同时安装知识服务时，先看[知识中心部署说明](deploy/knowledge/README.md)，选择一种安装方式。
+以下命令启动基础环境，支持业务建模、数据字典和智能问数。**如需同时部署知识中心的文档解析与检索服务，请直接按[知识中心部署说明](deploy/knowledge/README.md#全新安装时一并启动知识服务)操作**，无需预先复制 `.env` 或执行下方命令。
 
 ```sh
 git clone https://github.com/aikernix/semora-community.git
@@ -92,7 +94,7 @@ docker compose -f docker-compose.yml -f deploy/compose.mvp.yml exec -T postgres 
 ### 4. 补充业务资料（可选）
 
 - **字段编码**　进入「数据源」，打开对应连接的「数据字典」，导入多工作表 Excel（`.xlsx`、`.xls`）。例如，示例订单的字段名为 `status`，可在同一行填写 `completed=已完成，cancelled=已取消`。导入报告列出异常位置。仅有业务名称的字典项可保存，补全字段名后更便于按字段检索。
-- **指标与口径**　在「知识中心」上传资料并测试检索，然后进入「业务域」绑定知识库。已有 WeKnora 服务可以通过「连接配置」填写服务地址和 API Key。
+- **指标与口径**　启用知识服务后，在「知识中心」上传业务文档、查看知识图谱并测试检索，再进入「业务域」绑定知识库。已有实例可通过[连接配置](deploy/knowledge/README.md#连接已有-weknora)接入。
 
 使用外部模型时，问数和导入可能将问题、字段说明、样本值和文档片段发给模型服务。请确认数据使用范围并按需脱敏。
 

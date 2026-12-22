@@ -1,0 +1,166 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1320 898" width="1320" height="898" role="img" aria-labelledby="title desc" lang="zh-CN" fill="#112b4b">
+  <title id="title">Semora 智能问数五层架构</title>
+  <desc id="desc">从应用交互层到智能编排层，查询以业务本体、数据字典和知识中心为语义依据。查询执行层负责 SQL 校验、只读访问和跨源计算，基础设施层提供数据源、模型、平台存储和知识服务。</desc>
+  <defs>
+    <linearGradient id="banner" x2="1" y2="0.2">
+      <stop stop-color="#081b37"/><stop offset=".58" stop-color="#0d2b55"/><stop offset="1" stop-color="#124784"/>
+    </linearGradient>
+    <linearGradient id="engine" x1="0" y1="0" x2="1" y2=".4">
+      <stop stop-color="#173f9a"/><stop offset=".55" stop-color="#1c59c6"/><stop offset="1" stop-color="#2073cc"/>
+    </linearGradient>
+    <linearGradient id="glass" x2="1" y2=".6">
+      <stop stop-color="#4a97ff"/><stop offset="1" stop-color="#6deafa"/>
+    </linearGradient>
+    <pattern id="dots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="4" cy="4" r="1.3" fill="#c7e6ff" opacity=".22"/>
+    </pattern>
+    <style>
+      text {font-family: -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif}
+      .layer {font-size:27px;font-weight:680}
+      .index {font:600 18px ui-monospace,Consolas,monospace;fill:#496d96;letter-spacing:1px}
+      .item {font-size:23px;font-weight:650}
+      .caption {font-size:20px;fill:#42607e}
+      .stage {font-size:24px;font-weight:630;fill:white}
+      .hint {font-size:19px;fill:#e2efff}
+      .line {fill:none;stroke:currentColor;stroke-width:1.85;stroke-linecap:round;stroke-linejoin:round}
+      .panel {fill:white;stroke:#cfdff0;stroke-width:1.5}
+    </style>
+    <g id="number-rule" stroke="#a9c4e0" fill="none">
+      <path d="M0 0h83"/><circle cx="86" cy="0" r="3"/>
+    </g>
+    <g id="link" stroke="#668eb8" stroke-width="2" fill="none" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M-5 10l5-5 5 5M0 5v18m-5-5 5 5 5-5"/>
+    </g>
+    <g id="database" class="line">
+      <ellipse cx="12" cy="5" rx="8.5" ry="3"/>
+      <path d="M3.5 5v14a8.5 3 0 0 0 17 0V5M3.5 12a8.5 3 0 0 0 17 0"/>
+    </g>
+    <g id="book" class="line">
+      <path d="M12 6C9 4 6 3 2 4v15c4-1 7 0 10 2 3-2 6-3 10-2V4c-4-1-7 0-10 2v15"/>
+    </g>
+    <g id="nodes" class="line">
+      <circle cx="12" cy="5" r="3"/><circle cx="5" cy="19" r="3"/><circle cx="19" cy="19" r="3"/>
+      <path d="M10.6 7.7 6.4 16.3M13.4 7.7l4.2 8.6M8 19h8"/>
+    </g>
+  </defs>
+  <rect width="1320" height="898" rx="24" fill="#f3f7fc"/>
+  <!-- Semora wordmark and layered data planes -->
+  <path d="M0 24Q0 0 24 0H1296Q1320 0 1320 24V122H0Z" fill="url(#banner)"/>
+  <path fill="url(#glass)" transform="translate(36 29) scale(2)" d="M29 3c-7 0-15 2-20 6-6 5-4 10 5 11l3-4c-5-1-6-2-3-4 3-2 8-3 12-3zM3 29c7 0 15-2 20-6 6-5 4-10-5-11l-3 4c5 1 6 2 3 4-3 2-8 3-12 3z"/>
+  <text x="114" y="76" style="font-size:45px;font-weight:700;letter-spacing:-1.2px;fill:white">Semora</text>
+  <path d="M307 41v40" stroke="#547298" stroke-width="2"/>
+  <text x="340" y="74" style="font-size:35px;font-weight:620;letter-spacing:2px;fill:#f2f8ff">智能问数技术架构</text>
+  <rect x="788" width="522" y="10" height="104" fill="url(#dots)"/>
+  <g fill="none" stroke="#65bcff" stroke-width="1.6" opacity=".65">
+    <path d="M742 60h129l60 29h98m-192-56h90l47 23h80m107 10h44l40-20h75m-178 41h94l31 16h53"/>
+    <circle cx="742" cy="60" r="4"/><circle cx="837" cy="33" r="4"/><circle cx="1245" cy="46" r="4"/><circle cx="1236" cy="87" r="4"/>
+  </g>
+  <g transform="translate(1096 41)" stroke-linejoin="round" stroke-width="2">
+    <path d="M-84 40 0 8l84 32-84 32z" fill="#154677" stroke="#50a3fc"/>
+    <path d="M-84 21 0-11l84 32-84 32z" fill="#2275c7" stroke="#75d6ff"/>
+    <path d="M-84 2 0-30 84 2 0 34Z" fill="url(#glass)" stroke="#c9faff"/>
+    <path d="M-42 2 0-14 42 2 0 18Z" fill="none" stroke="#d7faff"/>
+    <circle cy="2" r="5" fill="white"/>
+  </g>
+  <!-- 01 -->
+  <g transform="translate(42 183)">
+    <text class="index">01</text><use xlink:href="#number-rule" x="40" y="-6"/>
+    <text class="layer" y="38">应用交互层</text>
+  </g>
+  <rect class="panel" x="232" y="152" width="1052" height="90" rx="16"/>
+  <path d="M458 178v38m200-38v38m192-38v38m210-38v38" stroke="#dae5f1" stroke-width="2"/>
+  <g color="#2661b9">
+    <g class="line" transform="translate(262 182) scale(1.25)">
+      <path d="M4 3h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H8l-6 3V5a2 2 0 0 1 2-2Z"/>
+      <path d="M7 14v-3m5 3V7m5 7V9"/>
+    </g>
+    <use xlink:href="#nodes" transform="translate(502 182) scale(1.25)"/>
+    <use xlink:href="#database" transform="translate(696 182) scale(1.25)"/>
+    <use xlink:href="#book" transform="translate(885 182) scale(1.25)"/>
+    <g class="line" transform="translate(1088 182) scale(1.25)">
+      <path d="M2 7h4m6 0h10M2 17h10m6 0h4"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>
+    </g>
+  </g>
+  <g class="item">
+    <text x="306" y="205">查询工作台</text><text x="546" y="205">业务域</text><text x="740" y="205">数据源</text>
+    <text x="930" y="205">知识中心</text><text x="1132" y="205">模型与设置</text>
+  </g>
+  <use xlink:href="#link" x="758" y="242"/>
+  <!-- 02 -->
+  <g transform="translate(42 318)">
+    <text class="index">02</text><use xlink:href="#number-rule" x="40" y="-6"/>
+    <text class="layer" y="38">智能编排层</text>
+  </g>
+  <rect x="232" y="270" width="1052" height="128" rx="16" fill="url(#engine)"/>
+  <g stroke="#a1d2ff" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path id="arrow" d="M424 334h30m-7-7 7 7-7 7"/>
+    <use xlink:href="#arrow" x="212"/><use xlink:href="#arrow" x="424"/><use xlink:href="#arrow" x="636"/>
+  </g>
+  <g text-anchor="middle">
+    <g class="stage">
+      <text x="334" y="326">需求理解</text><text x="546" y="326">口径确认</text><text x="758" y="326">SQL 生成</text>
+      <text x="970" y="326">独立复核</text><text x="1182" y="326">结果交付</text>
+    </g>
+    <g class="hint">
+      <text x="334" y="362">识别指标与条件</text><text x="546" y="362">按需澄清歧义</text><text x="758" y="362">规划查询步骤</text>
+      <text x="970" y="362">核对统计逻辑</text><text x="1182" y="362">解读与追溯</text>
+    </g>
+  </g>
+  <use xlink:href="#link" x="758" y="398"/>
+  <!-- 03 -->
+  <g transform="translate(42 481)">
+    <text class="index">03</text><use xlink:href="#number-rule" x="40" y="-6"/>
+    <text class="layer" y="38">业务语义层</text>
+  </g>
+  <g fill="#ebf9f7" stroke="#a2dbd5" stroke-width="1.5">
+    <rect x="232" y="426" width="340" height="142" rx="16"/><rect x="588" y="426" width="340" height="142" rx="16"/><rect x="944" y="426" width="340" height="142" rx="16"/>
+  </g>
+  <g color="#0b807c">
+    <use xlink:href="#nodes" transform="translate(325 456) scale(1.35)"/>
+    <g class="line" transform="translate(681 456) scale(1.35)">
+      <rect x="2" y="3" width="20" height="18" rx="2"/><path d="M2 9h20M2 15h20M9 9v12"/>
+    </g>
+    <use xlink:href="#book" transform="translate(1037 456) scale(1.35)"/>
+  </g>
+  <g style="font-size:26px;font-weight:680;fill:#075955">
+    <text x="371" y="481">业务本体</text><text x="727" y="481">数据字典</text><text x="1083" y="481">知识中心</text>
+  </g>
+  <g class="caption" text-anchor="middle">
+    <text x="402" y="531">业务对象 · 字段 · 关联关系</text>
+    <text x="758" y="531">Excel 码表 · 字段取值映射</text>
+    <text x="1114" y="531">文档解析 · 知识图谱 · 检索</text>
+  </g>
+  <use xlink:href="#link" x="758" y="568"/>
+  <!-- 04 -->
+  <g transform="translate(42 639)">
+    <text class="index">04</text><use xlink:href="#number-rule" x="40" y="-6"/>
+    <text class="layer" y="38">查询执行层</text>
+  </g>
+  <rect class="panel" x="232" y="596" width="1052" height="118" rx="16"/>
+  <path d="M580 622v66m356-66v66" stroke="#dae5f1" stroke-width="2"/>
+  <g text-anchor="middle">
+    <g class="item">
+      <text x="402" y="645">SQL 校验与转换</text><text x="758" y="645">只读查询执行</text><text x="1114" y="645">跨源联合计算</text>
+    </g>
+    <g class="caption">
+      <text x="402" y="683">SQLGlot · 方言适配</text><text x="758" y="683">按需预检 · 超时与行数控制</text><text x="1114" y="683">DuckDB · 关联与聚合</text>
+    </g>
+  </g>
+  <use xlink:href="#link" x="758" y="714"/>
+  <!-- 05 -->
+  <g transform="translate(42 786)">
+    <text class="index">05</text><use xlink:href="#number-rule" x="40" y="-6"/>
+    <text class="layer" y="38">基础设施层</text>
+  </g>
+  <rect x="232" y="742" width="1052" height="122" rx="16" fill="#e3ecf7" stroke="#cddcee"/>
+  <path d="M495 769v68m263-68v68m263-68v68" stroke="#c0d2e6" stroke-width="2"/>
+  <g text-anchor="middle">
+    <g class="item">
+      <text x="364" y="793">业务数据源</text><text x="627" y="793">模型服务</text><text x="890" y="793">平台存储</text><text x="1153" y="793">知识服务</text>
+    </g>
+    <g class="caption">
+      <text x="364" y="832">原生协议 · JDBC</text><text x="627" y="832">兼容 OpenAI 接口</text>
+      <text x="890" y="832">PostgreSQL · 持久卷</text><text x="1153" y="832">semora-knowledge</text>
+    </g>
+  </g>
+</svg>
