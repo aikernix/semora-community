@@ -1,45 +1,126 @@
-# Semora demo · 界面演示
+# Semora 界面演示
 
-[返回项目说明](../README.md)
+[返回项目说明](../README.md) · [查询工作台](#查询工作台) · [知识与口径](#知识与口径) · [数据字典与关联分析](#数据字典与关联分析) · [业务域](#业务域)
 
-All screenshots use synthetic data. The catalog and relationship counts are illustrative.
+同一个月，销售团队统计出 **442 元**成交额，运营团队却只统计出 **278 元**。两个数字都可以成立。下面用同一组订单，看看 Semora 如何把差异追溯到具体的业务规则。
 
-所有截图均使用合成数据。表数和关联数仅用于演示。
+## 查询工作台
 
-## Query Workbench · 查询工作台
+> 2026 年 10 月，每个销售渠道已完成的订单有多少笔，实付金额合计是多少？按金额从高到低排列。
 
-View the original question, its interpreted requirements, and the results together. 在同一页查看原始需求、理解后的口径和查询结果。
+选择「销售运营」业务域，在工作台提交问题。展开「需求与口径」，可以对照原始问题和系统理解的统计范围。
 
-<img src="images/workbench-demo.png" alt="Query Workbench showing sales by channel · 查询工作台展示各渠道成交额" width="900">
+![查询工作台展示三个渠道的已完成订单、金额和需求口径](images/workbench-demo.png)
 
-### Clarification · 澄清业务口径
+线上商城 218 元、零售门店 149 元、合作伙伴 75 元，合计 **4 笔，442 元**。这道题可以用[快速启动](../README.md#快速启动)中的订单表复现。
 
-Confirm how to define an active customer and which region field to use. 查询前确认活跃客户的定义和地区分组字段。
+## 知识与口径
 
-<img src="images/clarification-demo.png" alt="Clarification choices for active customers and regions · 确认活跃客户和地区口径" width="900" loading="lazy">
+> 2026 年 10 月的星帆订单有几笔，成交额是多少？
 
-### Execution record · 执行记录
+“星帆订单”是运营团队定义的指标。订单表里没有同名字段，定义写在「销售口径手册」里。
 
-Inspect the executed SQL and its result column mappings. 查看实际执行的 SQL 及结果列映射。
+### 从业务文档找到统计规则
 
-<img src="images/execution-record-demo.png" alt="Execution record showing SQL · 执行记录中的 SQL" width="900" loading="lazy">
+知识中心将两份运营文档整理成 10 个知识页面。打开「知识图谱」，可以沿着文档、概念和实体之间的连线查看相关内容。
 
-## Data sources · 数据源
+![销售口径手册的知识图谱，展示渠道业绩说明和星帆运营规则](images/knowledge-graph-demo.png)
 
-### Connection setup · 数据源配置
+在「检索测试」中提问“星帆订单的判定条件和成交额怎么算？”，可以在命中的知识页面中核对两项条件，**订单已完成**，且**单笔实付金额不低于 120 元**。
 
-Configure a database connection and test it before adding the source. 填写连接信息，测试通过后添加数据源。
+<details>
+<summary>查看检索命中的页面和原文</summary>
 
-<img src="images/datasource-config-demo.png" alt="PostgreSQL data source configuration dialog · PostgreSQL 数据源配置弹窗" width="900" loading="lazy">
+![知识检索测试返回星帆订单的判定标准、金额门槛和计算方式](images/knowledge-search-demo.png)
 
-### Relationship discovery · 自动关联分析
+</details>
 
-Run relationship analysis and review its results by status. 启动关联分析后，按状态查看已生效、待审核和已停用的关系。
+### 确认口径，继续原任务
 
-<img src="images/relationship-analysis-demo.png" alt="Discovered relationships with a synthetic count of 428 · 428 条合成关联的分析结果页" width="900" loading="lazy">
+本次查询中，Semora 询问“星帆”指商品名称还是其他业务含义。用户只指定了规则来源，没有手动输入金额门槛。
 
-## Ontology Studio · 本体工作室
+> 按知识库中的星帆订单统计规则来算。
 
-Organize sources into a business domain and manage cross-source relationships. 演示业务域绑定两个数据源，共 380 个表映射，并展示跨源关联的状态与数量。
+![在澄清卡中指定采用知识库中的星帆订单统计规则](images/clarification-demo.png)
 
-<img src="images/ontology-demo.png" alt="Ontology Studio with 380 synthetic table mappings · 含 380 个合成表映射的本体工作室" width="900" loading="lazy">
+确认后，工作台返回 **2 笔，278 元**。对照[示例订单](../examples/sales_demo.sql)，可以逐笔解释差额。
+
+| 十月已完成订单 | 单笔实付 | 计入星帆订单 | 原因 |
+| :--- | ---: | :---: | :--- |
+| 零售门店 | 149 元 | 是 | 达到金额门槛 |
+| 线上商城 | 129 元 | 是 | 达到金额门槛 |
+| 线上商城 | 89 元 | 否 | 低于 120 元 |
+| 合作伙伴 | 75 元 | 否 | 低于 120 元 |
+
+两笔未达门槛的订单合计 164 元，正好解释了 442 元与 278 元的差额。
+
+<details>
+<summary>查看星帆订单的查询结果</summary>
+
+![查询结果显示星帆订单 2 笔，成交额 278 元](images/rule-result-demo.png)
+
+</details>
+
+### 从结果回看执行依据
+
+打开「执行记录 → 查询语句」，展开「参数与步骤依赖」。实际 SQL 按订单编号去重计数，对实付金额求和。参数 `p2` 为 `completed`，`p3` 为 `120`，对应上面的两条规则。
+
+![实际执行的 SQL 和日期、订单状态、实付金额参数](images/execution-record-demo.png)
+
+<details>
+<summary>查看「资料与口径」中的用户补充和引用依据</summary>
+
+![执行记录展示本次统计口径、补充答案和引用的星帆订单统计规则](images/evidence-demo.png)
+
+</details>
+
+## 数据字典与关联分析
+
+> 2026 年 10 月，哪些松风会员买过家居类商品？只算已完成的订单，列出客户姓名和家居商品实付总金额，按金额从高到低排。
+
+这道题同时涉及客户、商品和订单。客户表记录会员等级，商品表记录分类，订单表记录实付金额。
+
+<details>
+<summary>查看 PostgreSQL 数据源配置</summary>
+
+![添加销售业务库，填写 PostgreSQL 连接信息并测试连接](images/datasource-config-demo.png)
+
+</details>
+
+### 用字典核对业务编码
+
+在「数据源 → 数据字典」导入 Excel。示例工作簿的「会员」和「商品」两个工作表共包含 5 个码值，本次查询使用其中两个。
+
+| 业务条件 | 对应字段 | 实际筛选值 |
+| :--- | :--- | :--- |
+| 松风会员 | `customers.tier_code` | `X7` |
+| 家居类商品 | `products.category_code` | `C6` |
+
+![数据字典展示会员等级和商品分类的来源工作表、字段与码值原文](images/dictionary-demo.png)
+
+### 用关联关系连接三张表
+
+在「关联关系」中点击「AI构建关联关系」。本例中，两条多对一关系均已生效。订单通过 `customer_id` 关联客户，通过 `product_id` 关联商品。
+
+![订单表到商品表和客户表的两条多对一关联均已生效](images/relationship-analysis-demo.png)
+
+查询按客户汇总符合条件的订单，得到 **小方 149 元、小林 129 元**。小林另有一笔 89 元的户外商品订单，未计入家居消费。
+
+<details>
+<summary>查看三表联查的结果与排序</summary>
+
+![松风会员家居消费明细按实付金额降序排列](images/join-demo.png)
+
+</details>
+
+## 业务域
+
+在「业务域 → 销售运营 → 绑定资源」中，可以看到这几次查询共用的「销售业务库」和「销售口径手册」。数据源提供表结构、关联和字段字典，知识库提供企业内部的指标定义。
+
+![销售运营业务域连接已建模的数据源与包含两份文档的知识库](images/ontology-demo.png)
+
+---
+
+**演示说明**　截图由 Semora 社区版前端回放合成销售数据的实测记录生成，查询和数据源使用演示名称。快速启动提供订单表，三表联查另使用客户表、商品表和 Excel 字典，星帆订单示例还需[接入知识中心](../deploy/knowledge/README.md)并绑定规则文档。模型的澄清方式和检索结果可能随问法变化。
+
+[返回项目说明](../README.md) · [快速启动](../README.md#快速启动)
