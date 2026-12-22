@@ -187,28 +187,28 @@ def test_api_preserves_double_timeout_as_relation_evidence():
     assert c['status']=='pending' and c['research_pending'] is False
 
 
-def test_positive_partial_coverage_cannot_bypass_threshold_with_model_agreement():
+def test_partial_matches_without_catalog_support_do_not_suffice():
     c=proposed(profile(.01,.03))
     finalize_relationships([c])
     assert c['status']=='unresolved'
-    assert 'insufficient_value_coverage' in c['evidence'][-1]['reasons']
+    assert 'reference_evidence_insufficient' in c['evidence'][-1]['reasons']
     for e in c['evidence']:
         if e['kind']=='independent_review':e['key_domain']='unknown'
     finalize_relationships([c])
     assert c['status']=='unresolved'
 
 
-@pytest.mark.parametrize('forward,reverse,accepted', [(.799,.799,False),(.80,.01,True),(.01,.80,True),(.01,.025,False),(1,0,True),(0,1,True)])
-def test_exact_eighty_percent_boundary_in_either_direction(forward,reverse,accepted):
+@pytest.mark.parametrize('forward,reverse', [(.799,.799),(.80,.01),(.01,.80),(.01,.025),(1,0),(0,1)])
+def test_confirmed_catalog_reference_is_independent_of_sample_boundary(forward,reverse):
     c=proposed(profile(forward,reverse))
-    c['evidence'].extend([{'kind':'explicit_field_reference'},{'kind':'structural_acceptance'},
-                         {'kind':'verified_partial_scope'}])
+    c['evidence'].append({'kind':'mapping_check', 'complete_target_key':True,
+                          'explicit':True, 'compatible_types':True})
     for e in c['evidence']:
         if e.get('kind') in {'model_semantic_review','independent_review'}:
             e.update(coverage_expectation='partial',coverage_assessment='incomplete_reference_data')
     finalize_relationships([c])
-    assert (c['status']=='accepted') is accepted
-    assert c['evidence'][-1]['required_coverage']==.8
+    assert c['status']=='accepted'
+    assert 'required_coverage' not in c['evidence'][-1]
 
 
 @pytest.mark.parametrize('side, matched, total, cardinality, expected', [
@@ -275,7 +275,7 @@ def test_low_coverage_stops_without_calling_a_second_model_for_approval():
     asyncio.run(research([c],lambda c:{'candidate_id':c['id'],'evidence':c['evidence']},fetch,Model(),persist,progress))
     assert len(calls)==1 and c['status']=='unresolved'
     assert c['review_required'] is False
-    assert 'insufficient_value_coverage' in c['evidence'][-1]['reasons']
+    assert 'reference_evidence_insufficient' in c['evidence'][-1]['reasons']
 
 
 def test_cached_partial_acceptance_from_previous_policy_is_not_restored():

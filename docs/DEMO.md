@@ -1,6 +1,6 @@
 # Semora demo · 界面演示
 
-[English README](../README.md) · [简体中文 README](../README.zh-CN.md)
+[返回项目说明](../README.md)
 
 All screenshots use synthetic data. The catalog and relationship counts are illustrative.
 

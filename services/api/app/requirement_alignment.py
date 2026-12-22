@@ -138,9 +138,16 @@ class RequirementAlignment:
     def _analysis_failed(self, run, exc, prefix):
         if isinstance(exc, TaskSupersededError):
             return self.workflow._discard_superseded_task(run)
-        return self._fail(run, f"{prefix}：{getattr(exc, 'public_message', str(exc))}")
+        from .delivery import failure_message
+        return self._fail(run, f"{prefix}：{failure_message(run, exc)}")
 
     def _persist_answers(self, run, draft, visible, answers):
+        facts = self.apply_answers(run, draft, visible, answers)
+        self.workflow.store.save_run(run)
+        return facts
+
+    @staticmethod
+    def apply_answers(run, draft, visible, answers):
         gathered_facts = []
         for item in visible:
             value = str(answers.get(item.id, "")).strip()
@@ -181,7 +188,6 @@ class RequirementAlignment:
             run.clarification_history.append(
                 {"key": submission_key, "stage": draft.clarification_stage}
             )
-        self.workflow.store.save_run(run)
         return gathered_facts
 
     async def _analyse_answers(self, run, draft, facts, ontology_model):

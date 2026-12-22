@@ -1,6 +1,12 @@
 from semora_contracts import LogicalQueryPlan, SQLProgram, SQLProgramStep
 
-from app.query_alignment import inspect_alignment, validate_logical_refs
+from app.query_alignment import (
+    inspect_alignment,
+    normalize_plan_refs,
+    predicate_errors,
+    recover_plan,
+    validate_logical_refs,
+)
 from app.query_alignment import validate_required_object_gaps
 from semora_contracts import QueryUnderstanding
 import pytest
@@ -106,6 +112,94 @@ def test_logical_plan_references_are_checked_against_published_materials():
     broken = plan().model_copy(deep=True)
     broken.output_refs = ["loan.missing"]
     assert validate_logical_refs(broken, materials()) == ["未知属性引用：loan.missing"]
+
+
+def test_resolve_only_unique_qualified_identifiers_without_touching_filter_values():
+    packet = materials()
+    p = plan()
+    p.subject_refs = ["organization.name", "org.ORG_NAME", "loan.customer_id"]
+    p.output_refs = ["organization.Org_Name", "balance_total"]
+    p.grain_refs = ["org.org_name"]
+    p.dimension_refs = [" organization.ORG_NAME "]
+    p.metrics[0].field_refs = ["loan.BALANCE"]
+    p.filters[0].field_refs = ["loan.STATUS"]
+    p.filters[0].value = "org.ORG_NAME"
+    normalize_plan_refs(p, packet)
+    assert p.subject_refs == ["organization", "loan"]
+    assert p.grain_refs == p.dimension_refs == ["organization.name"]
+    assert p.output_refs == ["organization.name", "balance_total"]
+    assert p.sort[0].target_ref == "balance_total"
+    assert p.metrics[0].field_refs == ["loan.balance"]
+    assert p.filters[0].field_refs == ["loan.status"]
+    assert p.filters[0].value == "org.ORG_NAME"
+    assert validate_logical_refs(p, packet) == []
+    canonical = p.model_dump()
+    normalize_plan_refs(p, packet)
+    assert p.model_dump() == canonical and packet == materials()
+
+
+def test_failed_hints_do_not_erase_usable_filters_or_business_constraints():
+    from app.sql_authoring import Understanding, validate_mapping_handoff
+
+    packet = materials()
+    p = plan()
+    p.subject_refs += ["wrong.unknown"]
+    p.output_refs += ["unavailable"]
+    report = Understanding(summary="统计", requirements={"filters": ["只包含有效记录"]},
+                           logical_plan=p)
+    normalize_plan_refs(p, packet)
+    validate_mapping_handoff(report, packet)
+    assert validate_logical_refs(p, packet)
+    recovered = recover_plan(p, packet)
+    assert recovered == plan()
+    assert report.requirements.filters == ["只包含有效记录"]
+
+
+def test_mapping_handoff_allows_unknown_value_but_requires_filter_reference():
+    from app.sql_authoring import Understanding, validate_mapping_handoff
+
+    report = Understanding(summary="统计", requirements={"filters": ["只包含有效记录"]},
+                           logical_plan=plan())
+    condition = report.logical_plan.filters[0]
+    condition.value = None
+    validate_mapping_handoff(report, materials())
+    assert condition.value is None and condition.description == "只包含有效记录"
+    condition.field_refs = []
+    with pytest.raises(ValueError, match="缺少对象.属性引用"):
+        validate_mapping_handoff(report, materials())
+    report.logical_plan = None
+    with pytest.raises(ValueError, match="必须提交逻辑计划"):
+        validate_mapping_handoff(report, materials())
+
+
+@pytest.mark.parametrize("ref", ["org.org_name", "organization.org_name", "other.org_name", "org_name"])
+def test_ambiguous_or_unknown_column_must_not_be_guessed(ref):
+    from app.sql_authoring import Understanding, validate_mapping_handoff
+
+    packet = materials()
+    packet["objects"][0]["object"]["properties"].append({"name": "another", "column": "ORG_NAME"})
+    p = plan()
+    p.filters[0].field_refs = [ref]
+    normalize_plan_refs(p, packet)
+    assert p.filters[0].field_refs == [ref]
+    report = Understanding(summary="统计", requirements={"filters": ["仅有效记录"]}, logical_plan=p)
+    with pytest.raises(ValueError, match="未知属性引用"):
+        validate_mapping_handoff(report, packet)
+    assert recover_plan(p, packet) is None
+
+
+def test_duplicate_tables_and_join_pairs_are_never_resolved_across_sources():
+    packet = materials()
+    packet["objects"].append({"object": {"name": "other", "table": "org",
+                                          "properties": [{"name": "v", "column": "org_name"}]}})
+    p = LogicalQueryPlan(join_filters=[{
+        "field_refs": ["organization.org_name", "org.org_name"],
+        "operator": "eq", "description": "两端相同", "relation_ref": "missing",
+    }])
+    normalize_plan_refs(p, packet)
+    assert p.join_filters[0].field_refs == ["organization.name", "org.org_name"]
+    assert set(predicate_errors(p, packet)) == {"未知属性引用：org.org_name", "未知关系引用：missing"}
+    assert recover_plan(p, packet) is None
 
 
 def test_ast_alignment_accepts_matching_query():

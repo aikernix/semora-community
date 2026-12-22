@@ -18,7 +18,7 @@
 html, body, #app { width: 100%; height: 100%; margin: 0; }
 body { color: var(--semora-ink); background: var(--semora-page); }
 button, textarea, input { font: inherit; }
-.app-shell { display: flex; height: 100%; min-width: 1120px; overflow: hidden; }
+.app-shell { display: flex; height: 100%; min-width: 0; overflow: hidden; }
 .global-nav { width: 224px; flex: none; padding: 22px 12px 16px; background: var(--semora-sidebar); border-right: 1px solid var(--semora-line); display: flex; flex-direction: column; position: relative; transition: width .2s; }
 .global-nav.collapsed { width: 72px; }
 .brand { height: 54px; display: flex; align-items: center; gap: 11px; padding: 0 13px; cursor: pointer; }
@@ -106,7 +106,10 @@ button, textarea, input { font: inherit; }
 .management-page .t-button--theme-default.t-button--variant-outline:hover:not(:disabled) { color: var(--management-blue); border-color: #9bb9db; background: #f4f8fd; }
 .management-page .t-input:not(.t-size-s) { min-height: 36px; }
 @media (max-width: 760px) {
-  .global-nav:not(.collapsed) { width: 156px; }
+  .global-nav, .global-nav:not(.collapsed), .global-nav.collapsed { width: 54px; padding: 10px 5px; }
+  .global-nav :is(.brand-word, nav button span, .user div, .collapse-button) { display: none; }
+  .global-nav :is(.brand, nav button, .user) { justify-content: center; padding: 0; }
+  .global-nav nav button { padding: 0; }
   .management-page { padding: 26px 20px; }
   .management-page > .page-header { margin-bottom: 24px; }
   .management-page > .page-header h1 { font-size: 25px; }

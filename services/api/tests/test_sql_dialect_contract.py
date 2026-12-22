@@ -25,6 +25,15 @@ def test_all_sql_writers_share_the_same_baseline_contract(prompt):
     assert "DuckDB" in SQL_CONTRACT
 
 
+def test_compact_text_date_range_keeps_column_and_string_bounds(sources):
+    sources["objects"][0]["properties"].append({"name": "data_dt", "type": "string"})
+    sql = "SELECT id FROM items WHERE data_dt >= :start_day AND data_dt < :end_day"
+    bounds = {"start_day": "20260201", "end_day": "20260301"}
+    artifact = compile_step(step(sql=sql, parameters=bounds), sources)
+    assert "WHERE data_dt >= %(p0)s AND data_dt < %(p1)s" in artifact.physical_sql
+    assert set(artifact.parameters.values()) == set(bounds.values())
+
+
 @pytest.mark.parametrize("engine,source", [("source", "a"), ("source", "b"), ("local", "")])
 @pytest.mark.parametrize("expression", [
     "CURRENT_DATE - INTERVAL '30 days'",

@@ -98,28 +98,33 @@ func (s *Store) deleteDatasource(ctx context.Context, id string) error {
 		return err
 	}
 	if len(domains) > 0 {
-		return deletionConflict(fmt.Sprintf("数据源仍被 %s 引用，请先在本体工作室解绑。", strings.Join(domains, "、")))
+		return deletionConflict(fmt.Sprintf("数据源仍被 %s 引用，请先在「业务域」中解除绑定。", strings.Join(domains, "、")))
 	}
-	var historical, running bool
+	// Queries pin their source scope before the ontology and SQL are available.
+	// Finished and paused runs retain their snapshots, SQL and results independently.
+	var queryRunning, analysisRunning bool
 	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM semora_meta.runs r
-		WHERE jsonb_path_exists(r.payload, '$.**.data_source_id ? (@ == $source)',
-			jsonb_build_object('source', $1::text))
-		OR jsonb_path_exists(r.payload, '$.**.dataSourceId ? (@ == $source)',
-			jsonb_build_object('source', $1::text))
-		OR EXISTS (SELECT 1 FROM ontology_core.snapshots s
-			WHERE s.content_hash=r.payload #>> '{ontology,content_hash}'
-			AND jsonb_path_exists(s.payload, '$.**.dataSourceId ? (@ == $source)',
-				jsonb_build_object('source', $1::text)))),
+		WHERE r.status NOT IN ('completed','failed','clarifying','awaiting_approval')
+		AND (
+			jsonb_path_exists(r.payload, '$.**.data_source_id ? (@ == $source)',
+				jsonb_build_object('source', $1::text))
+			OR jsonb_path_exists(r.payload, '$.**.dataSourceId ? (@ == $source)',
+				jsonb_build_object('source', $1::text))
+			OR EXISTS (SELECT 1 FROM ontology_core.snapshots s
+				WHERE s.content_hash=r.payload #>> '{ontology,content_hash}'
+				AND jsonb_path_exists(s.payload, '$.**.dataSourceId ? (@ == $source)',
+					jsonb_build_object('source', $1::text)))
+		)),
 		EXISTS(SELECT 1 FROM semora_meta.datasource_onboarding_jobs
 			WHERE (datasource_id=$1 OR peer_datasource_id=$1)
-			AND status NOT IN ('completed','completed_with_pending','failed','cancelled'))`, id).Scan(&historical, &running)
+			AND status NOT IN ('completed','completed_with_pending','failed','cancelled'))`, id).Scan(&queryRunning, &analysisRunning)
 	if err != nil {
 		return err
 	}
-	if historical {
-		return deletionConflict("该数据源被历史查询引用，无法删除。历史查询和数据源均已保留。")
+	if queryRunning {
+		return deletionConflict("该数据源仍有查询在运行，请等待完成或取消后再删除。")
 	}
-	if running {
+	if analysisRunning {
 		return deletionConflict("该数据源仍有扫描或分析任务，请等待或取消任务后再删除。")
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE semora_meta.datasources SET status='deleted' WHERE id=$1`, id); err != nil {

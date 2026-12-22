@@ -3,6 +3,8 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 from app import prepared_context
 from app.continuation import handoff
 from app.ontology_paths import connect_objects
@@ -23,7 +25,7 @@ def test_keyword_requests_are_independent_and_knowledge_failure_does_not_block(m
     w,session,_,_=harness(monkeypatch)
     run=QueryRun(session_id=session.id,domain='test',question='Query totals')
     _,ont=asyncio.run(w.snapshot_loader('test'));ont['knowledgeBaseIds']=['kb']
-    w.model=SimpleNamespace(complete_json=AsyncMock(return_value={'knowledge_keywords':['total','status','total']}))
+    w.model=SimpleNamespace(complete_json=AsyncMock(return_value={'rules':['total','status','total']}))
     search=AsyncMock(side_effect=[RuntimeError('offline'),RuntimeError('offline'),[]])
     monkeypatch.setattr(prepared_context.knowledge_service,'_wiki_search',search)
     saved=asyncio.run(prepared_context.prepare_context(w,run,run.question,ont,{}))
@@ -55,27 +57,28 @@ def test_research_page_is_available_to_sql_role_without_second_search(monkeypatc
     assert run.agent_memory['model_evidence_refs']
 
 
-def test_value_probe_checks_scope_and_reports_incomplete_results(monkeypatch):
+@pytest.mark.parametrize("physical", ["Status", "Opening balance ($m.)", "列-1"])
+def test_value_probe_checks_scope_and_reports_incomplete_results(monkeypatch, physical):
     from app import field_value_probe
     from semora_contracts import AuthorizationContext, ExecutionResult
 
-    column = {"name": "Status", "sensitivity": "internal"}
+    column = {"name": physical, "sensitivity": "internal"}
     packet = {
         "objects": [{"object": {"name": "item", "table": "public.items", "dataSourceId": "source",
-                                "properties": [{"name": "status", "column": "Status"}]}}],
+                                "properties": [{"name": "status", "column": physical}]}}],
         "schemas": [{"object": "item", "tables": [{"columns": [column]}]}],
     }
     source = SimpleNamespace(scan_result={"capabilities": {"query": "verified"}})
     monkeypatch.setattr(field_value_probe.datasource_service.repository, "get", lambda _: source)
     monkeypatch.setattr(field_value_probe, "dialect_for", lambda _: "postgres")
     execute = AsyncMock(return_value=ExecutionResult(
-        columns=["Status"], rows=[["open"], ["unknown+"], [None], ["x" * 81]],
+        columns=[physical], rows=[["open"], ["unknown+"], [None], ["x" * 81]],
         row_count=4, duration_ms=1,
     ))
     run = QueryRun(session_id="session", domain="test", question="Which statuses exist?",
                    authorization=AuthorizationContext(subject="user", username="user",
                                                       allowed_data_source_ids=["source"]))
-    toolkit = ResearchTools(SimpleNamespace(execute=execute, emit=lambda *args: None), run, {}, {})
+    toolkit = ResearchTools(SimpleNamespace(execute=execute, emit=lambda *args: None), run, {"objects": [packet["objects"][0]["object"]]}, {})
     toolkit.context_state = {"packet": packet}
 
     async def probe():
@@ -88,10 +91,8 @@ def test_value_probe_checks_scope_and_reports_incomplete_results(monkeypatch):
     assert result["values"] == ["open", "unknown+", None]
     assert result["complete"] is False
     execute.assert_awaited_once()
-    assert execute.call_args.args[0] == 'SELECT DISTINCT "Status" FROM "public"."items" ORDER BY "Status" LIMIT 129'
+    assert execute.call_args.args[0] == f'SELECT DISTINCT "{physical}" FROM "public"."items" ORDER BY "{physical}" LIMIT 129'
     assert execute.call_args.args[3]["max_result_rows"] == 128
-
-    import pytest
 
     column["sensitivity"] = "restricted"
     with pytest.raises(ValueError, match="敏感字段"):

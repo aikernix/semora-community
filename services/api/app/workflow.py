@@ -23,11 +23,13 @@ from semora_contracts import (
 )
 from semora_telemetry import traced_operation
 from .ontology import ontology_service
-from .continuation import handoff
+from .continuation import handoff, is_retry, prepare_retry
 from .evidence_policy import EVIDENCE_REUSE_TTL_SECONDS
+from . import query_scope as query_policy
 from .store import Store
 from .settings import settings_service
 from .executor_client import ExecutorClient
+from .delivery import failure_message
 
 Executor = Callable[[str, dict, list[str], dict], Awaitable[ExecutionResult]]
 InjectedExecutor = Callable[[str, dict, list[str]], Awaitable[ExecutionResult]]
@@ -178,16 +180,21 @@ class Workflow:
         self.emit(run, "retrieval.started", RunStatus.RETRIEVING)
         try:
             run.ontology, ontology_model = await self._ontology_snapshot(run.domain)
+            if query_policy.restricted(run):
+                allowed = set(run.authorization.allowed_data_source_ids or [])
+                if not set(query_policy.sources(ontology_model)) <= allowed:
+                    raise PermissionError("业务域数据源已变更")
             from .database_routes import modeling_service
             run.ontology, ontology_model = project_query_tables(
                 run.ontology, ontology_model, modeling_service.repository,
-                modeling_service.datasources.repository, question=run.question)
+                modeling_service.datasources.repository, question=run.question,
+                protected=query_policy.restricted(run))
             source_id = str(ontology_model.get("dataSourceId") or "")
             if not source_id:
                 raise ValueError("本体未绑定数据源")
             if run.ontology.data_source_id and run.ontology.data_source_id != source_id:
                 raise ValueError("本体快照数据源绑定不一致")
-            if run.continuation:
+            if run.continuation and not run.continuation.get("fresh_retry"):
                 source = self.store.runs.get(run.continuation["source_run_id"])
                 same = run.continuation.get("ontology") == run.ontology.model_dump(mode="json")
                 run.continuation["bindings_changed"] = not same
@@ -230,7 +237,7 @@ class Workflow:
             )
             return {"ontology_model": ontology_model}
         except Exception as exc:
-            run.error = str(exc) if isinstance(exc, QueryTableOutOfScope) else f"业务域绑定不可用：{exc}"
+            run.error = str(exc) if isinstance(exc, QueryTableOutOfScope) else f"业务域绑定不可用：{failure_message(run, exc)}"
             self.emit(run, "run.failed", RunStatus.FAILED, {"error": run.error}, "ontology")
             return {}
 
@@ -239,6 +246,10 @@ class Workflow:
             return run.question
         if run.continuation:
             c = run.continuation
+            if c.get("fresh_retry"):
+                # Current answers are passed separately to retrieval and SQL generation.
+                legacy = c.get("legacy_confirmations")
+                return f"{run.question}。用户补充确认：{legacy}" if legacy else run.question
             return json.dumps(
                 {
                     "需求单": c.get("requirement_form", {}),
@@ -300,7 +311,7 @@ class Workflow:
             if isinstance(exc, TaskSupersededError):
                 return self._discard_superseded_task(run)
             label = "需求分析失败"
-            run.error = f"{label}：{getattr(exc, 'public_message', str(exc))}"
+            run.error = f"{label}：{failure_message(run, exc)}"
             self.emit(run, "run.failed", RunStatus.FAILED, {"error": run.error}, "analyst")
             return {}
         if outcome.requirement is None:
@@ -357,7 +368,7 @@ class Workflow:
         except TaskSupersededError:
             return self._discard_superseded_task(run)
         except Exception as exc:
-            run.error = f"SQL生成未完成：{exc}"
+            run.error = f"SQL生成未完成：{failure_message(run, exc)}"
             self.emit(run, "run.failed", RunStatus.FAILED, {"error": run.error}, "sql_author")
         return {}
 
@@ -373,9 +384,9 @@ class Workflow:
         except Exception as exc:
             from .executor_errors import ExecutorOperationError
 
-            if isinstance(exc, ExecutorOperationError):
+            if isinstance(exc, ExecutorOperationError) and not run.agent_memory.get('execution_failure'):
                 run.agent_memory["execution_failure"] = [exc.public()]
-            run.error = f"SQL校验未完成：{exc}"
+            run.error = f"SQL校验未完成：{failure_message(run, exc)}"
             self.emit(run, "run.failed", RunStatus.FAILED, {"error": run.error}, "executor")
         return {}
 
@@ -389,6 +400,12 @@ class Workflow:
                 run.answer = await summarize_result(self, run)
             except TaskSupersededError:
                 return self._discard_superseded_task(run)
+            except Exception:
+                import logging
+                from .result_summary import basic_result_description
+                logging.getLogger(__name__).exception("Result narration failed run=%s", run.id)
+                run.answer = basic_result_description(run.result)
+                run.delivery_warnings.append("结果说明暂不可用，已保留查询数据。")
             self.emit(
                 run,
                 "answer.completed",
@@ -415,8 +432,8 @@ class Workflow:
                 run.agent_memory["execution_failure"] = [exc.public()]
             run.result = None
             failure = (run.agent_memory.get('execution_failure') or [{}])[-1]
-            run.error = ('查询失败，' + failure['message'] if failure.get('error_type') == 'timeout'
-                         else f"查询执行未完成：{exc}")
+            run.error = ('查询失败，' + failure.get('message', 'SQL执行超时') if failure.get('error_type') == 'timeout'
+                         else f"查询执行未完成：{failure_message(run, exc)}")
             self.emit(run, "run.failed", RunStatus.FAILED, {"error": run.error}, "executor")
         return {}
 
@@ -430,6 +447,8 @@ class Workflow:
         domain: str | None,
         authorization: AuthorizationContext | None,
         mode: str = "auto",
+        *,
+        recheck_answers: dict[str, str] | None = None,
     ) -> tuple[QueryRun, SystemSettings]:
         authorization = authorization or AuthorizationContext(
             subject="test-user",
@@ -462,24 +481,19 @@ class Workflow:
             message_mode=mode,
         )
         source = self.store.runs.get(session.run_ids[-1]) if session.run_ids else None
-        unchanged_retry = question.strip().rstrip("。！!") in {
-            "重试",
-            "继续",
-            "再试一次",
-            "重新执行",
-            "按原口径继续",
-        }
+        unchanged_retry = is_retry(question)
+        fresh_retry = unchanged_retry and recheck_answers is not None
         # Recover a legacy retry that was incorrectly started as a fresh attempt.
         # Never cross an explicit new-demand boundary or authorization change.
         if (
             mode != "new"
             and unchanged_retry
+            and not fresh_retry
             and source
             and source.message_mode != "new"
             and not source.continuation
             and not source.user_answers
-            and source.question.strip().rstrip("。！!")
-            in {"重试", "继续", "再试一次", "重新执行", "按原口径继续"}
+            and is_retry(source.question)
         ):
             for previous_id in reversed(session.run_ids[:-1]):
                 previous = self.store.runs[previous_id]
@@ -500,7 +514,24 @@ class Workflow:
                 )
             )
         ):
-            if source.domain == domain and source.authorization == authorization:
+            if fresh_retry:
+                if (source.session_id != session.id or source.domain != domain
+                        or (source.authorization and source.authorization.subject != authorization.subject)):
+                    raise PermissionError("无法核实原查询的归属")
+                prepare_retry(run, source, session, self.store)
+                if recheck_answers is not None:
+                    run.continuation["configuration_recheck"] = True
+                if recheck_answers:
+                    from .clarifications import active_questions
+                    from .requirement_alignment import RequirementAlignment
+
+                    draft = source.requirement_draft
+                    visible = active_questions(draft.clarifications, recheck_answers)
+                    RequirementAlignment.apply_answers(run, draft, visible, recheck_answers)
+                    run.continuation["confirmed_facts"] = [
+                        fact.model_dump(mode="json") for fact in run.user_answers
+                    ]
+            elif source.domain == domain and source.authorization == authorization:
                 run.continuation = handoff(source, session)
                 prior = self._confirmed_history(source) if source.message_mode != "new" else []
                 if prior:
@@ -520,7 +551,7 @@ class Workflow:
             "run.started",
             RunStatus.RECEIVED,
             {
-                "question": question,
+                "question": run.question,
                 "domain": domain,
                 "authorization": authorization.model_dump(mode="json"),
             },
@@ -533,7 +564,7 @@ class Workflow:
                 RunStatus.RECEIVED,
                 {
                     "source_run_id": source.id,
-                    "summary": "继续上次失败的需求分析，保留已确认口径，重新生成 SQL",
+                    "summary": "保留原需求和已确认口径，按当前配置重新分析",
                 },
                 "conversation_owner",
             )
@@ -602,7 +633,7 @@ class Workflow:
                 raise
             except Exception as exc:
                 if run.status not in {RunStatus.FAILED, RunStatus.AWAITING_APPROVAL}:
-                    run.error = f"工作流编排失败：{exc}"
+                    run.error = f"工作流编排失败：{failure_message(run, exc)}"
                     self.emit(
                         run,
                         "run.failed",
@@ -631,6 +662,9 @@ class Workflow:
         mode: str = "auto",
     ) -> QueryRun:
         run, settings = self._prepare_run(session_id, question, domain=domain, authorization=authorization, mode=mode)
+        return self._launch(run, settings)
+
+    def _launch(self, run: QueryRun, settings: SystemSettings) -> QueryRun:
         if run.status != RunStatus.FAILED:
             task = asyncio.create_task(
                 self._invoke(run, settings, auto_align=False), name=f"semora-run-{run.id}"
@@ -728,25 +762,37 @@ class Workflow:
         )
         return self.store.runs[run.id]
 
-    def start_alignment(self, run: QueryRun, actor: str, answers: dict[str, str]) -> QueryRun:
+    def start_alignment(
+        self, run: QueryRun, actor: str, answers: dict[str, str],
+        current: AuthorizationContext | None = None,
+    ) -> QueryRun:
         if run.status != RunStatus.CLARIFYING or run.requirement_draft is None:
             raise ValueError("该查询当前不处于需求对齐状态，请查看任务的最新结果")
-        if run.requirement_draft.technical_gaps and not run.requirement_draft.clarifications:
-            raise ValueError("请先补齐已列出的配置缺口，再在聊天中继续分析当前需求")
         from .clarifications import active_questions, relevant_answers
 
-        questions = active_questions(run.requirement_draft.clarifications, answers)
-        answers = relevant_answers(run.requirement_draft.clarifications, answers)
+        draft = run.requirement_draft
+        gaps = draft.technical_gaps or (run.query_rehearsal.technical_gaps if run.query_rehearsal else [])
+        changed = current is not None and current != run.authorization
+        if changed and not gaps:
+            raise ValueError("业务域配置或权限已变化，请按当前配置重新发起查询")
+        questions = active_questions(draft.clarifications, answers)
+        answers = relevant_answers(draft.clarifications, answers)
         missing = [q.id for q in questions if q.blocking and not answers.get(q.id, "").strip()]
         if missing:
             raise ValueError("请先回答所有必填的澄清问题")
-        if run.query_rehearsal:
-            from .clarifications import active_gaps
-
-            if active_gaps(run.query_rehearsal, answers):
-                raise ValueError(
-                    "所选分支存在卡片已列出的技术缺口，请先补齐配置；本次未提交口径答案"
-                )
+        if changed or any(
+            all(answers.get(c.question_id) in c.values for c in gap.depends_on)
+            for gap in gaps
+        ):
+            # A graph checkpoint contains the old ontology. Recheck using only
+            # the original request, confirmed answers and freshly pinned scope.
+            session = self.store.sessions[run.session_id]
+            if not session.run_ids or session.run_ids[-1] != run.id:
+                raise ValueError("该查询已继续处理，请查看最新记录")
+            return self._launch(*self._prepare_run(
+                run.session_id, "继续", run.domain, current or run.authorization,
+                mode="continue", recheck_answers=answers,
+            ))
         run.agent_memory["pending_alignment"] = [{"actor": actor, "answers": answers}]
         self.emit(
             run,
@@ -778,7 +824,7 @@ class Workflow:
                     self.emit(run, "run.failed", RunStatus.FAILED, {"error": run.error})
                 raise
             except Exception as exc:
-                run.error = f"补充需求后台分析失败：{exc}"
+                run.error = f"补充需求后台分析失败：{failure_message(run, exc)}"
                 self.emit(run, "run.failed", RunStatus.FAILED, {"error": run.error}, "analyst")
             finally:
                 run.agent_memory.pop("pending_alignment", None)

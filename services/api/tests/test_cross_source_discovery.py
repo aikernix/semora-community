@@ -42,6 +42,7 @@ def engine_for(cards, records, model=None):
 def test_single_table_keywords_are_reused_and_single_sided_hits_are_excluded():
     tables, cards = fixture()
     a_order = next(key for key, card in cards.items() if card['physical_table']=='public.orders')
+    a_invoice = next(key for key, card in cards.items() if card['physical_table']=='public.invoice')
     b_customer = next(key for key, card in cards.items() if card['physical_table']=='crm.customer')
     records = {
         'a': {
@@ -56,12 +57,14 @@ def test_single_table_keywords_are_reused_and_single_sided_hits_are_excluded():
         },
     }
     engine, _ = engine_for(cards, records)
-    pairs = engine.recall()
-    assert list(pairs) == [(a_order, b_customer)]
+    pairs = asyncio.run(engine.recall())
+    assert set(pairs) == {(a_order, b_customer), (a_invoice, b_customer)}
+    assert [pair for pair, item in pairs.items() if item['hits']] == [(a_order, b_customer)]
+    assert pairs[(a_invoice, b_customer)]['key_hints'][0]['reference_field'] == 'customer_id'
     assert len(pairs[(a_order, b_customer)]['hits']) == 2
     assert engine.summary['union_keyword_count'] == 3
     assert engine.summary['shared_keyword_count'] == 2
-    assert engine.summary['cross_candidate_pairs'] == 1
+    assert engine.summary['cross_candidate_pairs'] == 2
 
 
 def test_missing_other_side_hit_is_computed_only_from_saved_source_cards():
@@ -86,7 +89,7 @@ def test_cross_prompt_has_two_source_groups_and_never_changes_single_source_prom
         'b': {'客户编号': {'keyword':'客户编号','items':None}},
     }
     engine, _ = engine_for(cards, records)
-    engine.recall()
+    asyncio.run(engine.recall())
     payload = next(iter(engine.cross_regions()))
     assert CROSS_COMPARE_SYSTEM != COMPARE_SYSTEM
     assert 'tables' not in payload
@@ -141,7 +144,7 @@ def test_failed_batch_does_not_block_other_cross_source_pairs():
                'b':{'客户编号':{'keyword':'客户编号','items':None}}}
     model = CrossModel(cards)
     engine, state = engine_for(cards, records, model)
-    engine.recall()
+    asyncio.run(engine.recall())
     pairs = sorted(engine.pair_evidence)
     model.invalid_pair = pairs[1]
     engine.cross_regions = lambda remaining: iter(payloads_for_pair(engine, pair) for pair in sorted(remaining))
@@ -161,7 +164,7 @@ def test_large_keyword_is_batched_instead_of_skipped(monkeypatch):
              'b':{'客户编号':{'keyword':'客户编号','items':None}}}
     monkeypatch.setenv('CROSS_SOURCE_MAX_TABLES_PER_KEYWORD','1')
     engine,_=engine_for(cards,records)
-    assert len(engine.recall())==4
+    assert len(asyncio.run(engine.recall()))==4
     assert engine.summary['cross_oversized_keywords']
     assert sum(len(p['comparison_pairs']) for p in engine.cross_regions())==4
 
@@ -170,7 +173,7 @@ def test_cross_resume_retries_only_failed_pairs_even_on_repeated_failure():
     _, cards = fixture()
     records = {source: {'客户编号': {'keyword': '客户编号', 'items': None}} for source in ('a', 'b')}
     engine, state = engine_for(cards, records)
-    failed = min(engine.recall())
+    failed = min(asyncio.run(engine.recall()))
     broken = True
 
     class Model(CrossModel):
@@ -239,7 +242,7 @@ def test_unexpected_cross_proposal_error_keeps_siblings_and_resumes_without_mode
 
     model = AllPairsModel(cards)
     engine, state = engine_for(cards, records, model)
-    failed_pair = min(engine.recall())
+    failed_pair = min(asyncio.run(engine.recall()))
     original = CrossSourceDiscovery.validated_proposal
     broken = True
 

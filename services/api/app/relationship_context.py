@@ -93,10 +93,14 @@ async def complete(model, system, payload, *, trace_context=None, activity=None)
     return result
 
 
-def field_references(text):
+def field_reference_paths(text):
     """ASCII identifiers can directly follow Chinese prose; match full paths."""
     for path in re.findall(r"(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)(?![A-Za-z0-9_])", text or ""):
-        parts = path.lower().split(".")
+        yield tuple(path.casefold().split("."))
+
+
+def field_references(text):
+    for parts in field_reference_paths(text):
         yield parts[-2], parts[-1]
 
 
@@ -147,17 +151,14 @@ def relationship_columns(table, protected=(), profile=None):
             origin = re.search(r"原类型\s*=\s*([A-Za-z]+\s*(?:\([^)]*\))?)", description)
             # Widened view strings are not proof of long-form text.
             kind = origin.group(1).lower() if origin else "unknown"
-        omitted = bool(re.match(r"(?:date|datetime|timestamp|time|interval|float|double|real|money|smallmoney|tinytext|text|mediumtext|longtext|clob|nclob|blob|bytea|binary|varbinary|image|json|jsonb|xml)\b", kind))
-        if (re.search(r"(?:date|time|timestamp|_at)$", name, re.I)
-                or re.search(r"日期|时间戳|时间|月份", re.split(r"[;；\n]", description)[0])):
-            omitted = True
+        omitted = bool(re.match(r"(?:interval|float|double|real|money|smallmoney|tinytext|text|mediumtext|longtext|clob|nclob|blob|bytea|binary|varbinary|image|json|jsonb|xml)\b", kind))
         numeric = re.match(r"(?:decimal|numeric|number)\s*\(\s*\d+\s*,\s*(\d+)\s*\)", kind)
         if numeric and int(numeric.group(1)) > 0:
             omitted = True
         length = re.match(r"(?:n?varchar|n?char|nvarchar2|varchar2)\s*\(\s*(\d+)\s*\)", kind)
         if length and int(length.group(1)) >= 1000:
             omitted = True
-        if not omitted and role not in {"time", "measure"}:
+        if not omitted and role != "measure":
             result.append(c)
     return result
 

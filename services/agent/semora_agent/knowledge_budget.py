@@ -104,16 +104,21 @@ async def compact_evidence_lines(model, passages, request, answers):
         parts[part_index] = "".join(lines)
 
 
-async def fit_knowledge_request(model, body, event=None):
+async def fit_knowledge_request(model, body, event=None, *, target_bytes=None, target_tokens=None, dedup_only=False):
     """Compact only application-owned knowledge in an oversized query request."""
     from copy import deepcopy
     from decimal import Decimal
 
-    from .context_budget import ContextBudgetError, context_limit
+    import asyncio
+    from .token_budget import estimate, INPUT
 
-    limit = context_limit()
     original_bytes = encoded_size(body)
-    if original_bytes <= limit:
+    async def over_budget(value):
+        if target_bytes is not None:
+            return encoded_size(value) > target_bytes
+        return await asyncio.to_thread(estimate, value) > (target_tokens or INPUT)
+
+    if target_tokens is None and not await over_budget(body):
         return body
 
     result = deepcopy(body)
@@ -190,6 +195,9 @@ async def fit_knowledge_request(model, body, event=None):
             message["content"] = json.dumps(node, ensure_ascii=False, separators=(",", ":"))
         return encoded_size(result)
 
+    if not passages:
+        return body
+
     unique = {}
     for _, source, sections, parts in passages:
         for section in sections:
@@ -201,40 +209,33 @@ async def fit_knowledge_request(model, body, event=None):
                 parts.append(section)
 
     size = render()
-    if size > limit and request and unique:
+    if not dedup_only and request and unique and await over_budget(result):
         rows = list(unique.values())
         kept = await review_evidence(model, [row for row, _ in rows], request, answers)
         for _, _, _, parts in passages:
             parts.clear()
-        for index in kept:
+        # Exclusion suggestions cannot override protected mapping lines.
+        protected = {i for i, (row, _) in enumerate(rows)
+                     if any(PROTECTED_LINE.search(line) for line in row["content"].splitlines())}
+        for index in sorted(set(kept) | protected):
             row, parts = rows[index]
             parts.append(row["content"])
         size = render()
-    if size > limit and request and unique:
+    if not dedup_only and request and unique and await over_budget(result):
         before_line_review = size
         await compact_evidence_lines(model, passages, request, answers)
         size = render()
         if event and size < before_line_review:
             event("agent.context.knowledge_line_compacted", {
-                "original_bytes": before_line_review, "request_bytes": size, "limit_bytes": limit,
+                "original_bytes": before_line_review, "request_bytes": size, "limit_bytes": target_bytes, "limit_tokens": target_tokens,
                 "summary": "已逐行缩减证据中的重复说明，保留原始编码和来源",
             })
-    if size > limit:
-        stats = {
-            "original_bytes": original_bytes, "request_bytes": size, "limit_bytes": limit,
-            "messages_bytes": encoded_size(result["messages"]),
-            "tool_schema_bytes": encoded_size(result.get("tools", [])),
-        }
-        if event:
-            event("agent.context.exceeded", {**stats, "summary": "必要查询上下文超出预算，未发起模型请求"})
-        message = (
-            "本次查询需要的字段、条件或知识证据在分批核对和逐行精简后仍超出模型请求预算。"
-            "请拆分筛选条件或缩小本次查询范围。关键证据已保留。"
-        ) if passages else None
-        raise ContextBudgetError(stats, message)
-    if event:
+    # The byte budget is a target. Never discard necessary evidence to hit it.
+    if size >= original_bytes:
+        return body
+    if event and not dedup_only:
         event("agent.context.knowledge_compacted", {
-            "original_bytes": original_bytes, "request_bytes": size, "limit_bytes": limit,
+            "original_bytes": original_bytes, "request_bytes": size, "limit_bytes": target_bytes, "limit_tokens": target_tokens,
             "summary": "已按查询条件分批核对知识证据，并缩减重复或无关片段",
         })
     return result

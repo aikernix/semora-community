@@ -2,7 +2,6 @@ import type { RunEvent } from './api'
 
 export interface AnalysisOutcome {
   key: string; created_at: string; title: string; summary: string; details: string[]
-  changes?: { path: string; before: unknown; after: unknown }[]
 }
 const text = (value: unknown) => typeof value === 'string' ? value : ''
 export function displayValue(value: unknown): string {
@@ -15,14 +14,14 @@ export function analysisOutcomes(events: RunEvent[]): AnalysisOutcome[] {
   const rows: AnalysisOutcome[] = []
   const seen = new Set<string>()
   const goals = new Map<string, string>()
-  const add = (event: RunEvent, title: string, summary: string, details: string[] = [], changes?: AnalysisOutcome['changes']) => {
+  const add = (event: RunEvent, title: string, summary: string, details: string[] = []) => {
     if (!summary) return
     const signature = JSON.stringify([event.event, event.data.step, event.data.attempt,
-      event.data.requirement?.version, title, summary, details, changes])
+      event.data.requirement?.version, title, summary, details])
     // Preserve different conclusions and steps, collapse exact replayed output.
     if (seen.has(signature)) return
     seen.add(signature)
-    rows.push({ created_at: event.created_at, key: `${event.created_at}-${rows.length}`, title, summary, details, changes })
+    rows.push({ created_at: event.created_at, key: `${event.created_at}-${rows.length}`, title, summary, details })
   }
   for (const e of events) {
     const d = e.data || {}, o = d.observation || {}
@@ -46,14 +45,12 @@ export function analysisOutcomes(events: RunEvent[]): AnalysisOutcome[] {
     }
     if (e.event === 'knowledge.prepared' && d.knowledge_pages > 0) {
       add(e, '取得辅助定义', `取得 ${d.knowledge_pages} 个相关知识页面，已用于选择本体对象`)
-    } else if (e.event === 'query.relations.published') {
+    } else if (e.event === 'knowledge.prepared' && d.knowledge_bases > 0) {
+      add(e, '检索业务资料', '本次未引用知识库页面')
+    } else if (e.event === 'query.relations.applied' || e.event === 'query.relations.published') {
       add(e, '自动补齐对应关系', text(d.summary))
-    } else if (e.event === 'query.relations.finished' && d.status !== 'published') {
+    } else if (e.event === 'query.relations.finished' && d.status !== 'applied' && d.status !== 'published') {
       add(e, '保留关联配置缺口', text(d.summary))
-    } else if (e.event === 'query.repair.completed') {
-      add(e, '已修正查询方案', d.summary || '候选修订已通过程序检查', (d.changed_paths || []).map((path: string) => `调整 ${path}`))
-    } else if (e.event === 'sql.repaired' || e.event === 'sql.semantic.corrected') {
-      add(e, '修正 SQL', text(d.summary), [d.step ? `步骤：${d.step}` : ''].filter(Boolean))
     } else if (e.event === 'rehearsal.ready') {
       add(e, '完成查询方案预演', `${d.questions || 0} 项待确认，${d.conditional_questions || 0} 个条件问题，${d.technical_gaps || 0} 项配置缺口`, d.skeleton || [])
     } else if (e.event === 'rehearsal.finalized') {
@@ -62,26 +59,20 @@ export function analysisOutcomes(events: RunEvent[]): AnalysisOutcome[] {
       add(e, '答案已填入预演方案', text(d.summary))
     } else if (e.event === 'rehearsal.configuration_required') {
       add(e, '需要补齐具体配置', text(d.summary), (d.gaps || []).map((g: any) => g.summary))
-    } else if (e.event === 'plan.candidate.validated') {
-      add(e, d.revision ? '修订查询方案' : '形成候选方案', text(d.summary),
-        [...(d.conclusions || []), ...(d.additional_changes ? [`另有 ${d.additional_changes} 处变化，完整记录见审计。`] : [])], d.changes || [])
-    } else if (e.event === 'plan.preflight.completed' || e.event === 'review.completed') {
-      const review = d.review || d
-      if (review.decision) add(e, review.decision === 'approved' ? '复核通过' : '复核发现问题', text(review.rationale),
-        [...(review.findings?.length ? review.findings.map((f: any) => `${f.message}；修复要求：${f.acceptance}`) : review.issues || []),
-         ...(review.resolutions || []).map((r: any) => `${r.status === 'resolved' ? '已解决' : '未解决'} ${r.finding_id}：${r.rationale}`)])
+    } else if (e.event === 'plan.candidate.validated' && !d.revision) {
+      add(e, '形成候选方案', text(d.summary), d.conclusions || [])
     } else if (e.event === 'alignment.required') {
       const req = d.requirement || {}
       const questions = (req.clarifications || []).map((q: any) => q.question)
       if (questions.length) add(e, '需要你补充', questions.join('；'), (req.clarifications || []).map((q: any) => q.reason).filter(Boolean))
     } else if (e.event === 'result.summary.completed') {
       add(e, d.mode === 'model' ? '形成业务结论' : '整理基本结果说明', text(d.summary))
+    } else if (e.event === 'sql.delivery.completed') {
+      add(e, '生成查询语句', text(d.summary))
     } else if (e.event === 'source.step.retry') {
       add(e, '重试超时查询', text(d.summary))
     } else if (e.event === 'source.step.completed') {
       add(e, '完成数据查询', `${text(d.summary) || '已取得所需信息'}${d.row_count !== undefined ? `，找到 ${d.row_count} 条记录` : ''}`)
-    } else if (e.event === 'plan.revision.stalled') {
-      add(e, '修订未取得进展', text(d.summary), d.finding_ids || [])
     }
   }
   return rows

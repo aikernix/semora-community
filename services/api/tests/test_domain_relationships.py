@@ -9,13 +9,15 @@ from app.datasource_modeling import ModelingRepository,ModelingService,_candidat
 
 @pytest.fixture
 def studio(monkeypatch):
-    a={'id':'public.events','name':'events','columns':[{'name':'owner_ref','type':'bigint'}]}
+    # Separate field roles allow the four statuses to coexist without duplicate joins.
+    fields = ['owner_ref', 'manager_ref', 'checker_ref', 'creator_ref']
+    a={'id':'public.events','name':'events','columns':[{'name':field,'type':'bigint'} for field in fields]}
     b={'id':'crm.entities','name':'entities','columns':[{'name':'id','type':'bigint'}]}
     sources={'a':SimpleNamespace(id='a',scan_result={'tables':[a]}),'b':SimpleNamespace(id='b',scan_result={'tables':[b]})}
     repository=ModelingRepository(dsn='')
     service=ModelingService(SimpleNamespace(repository=SimpleNamespace(get=lambda sid:sources[sid])),None,repository=repository)
     configuration={'domain':'fixture','name':'Test','sourcePackageRefs':[{'dataSourceId':'a'},{'dataSourceId':'b'}],
-        'objects':[{'name':'event','table':a['id'],'dataSourceId':'a','properties':[{'name':'owner_ref','column':'owner_ref'}]},
+        'objects':[{'name':'event','table':a['id'],'dataSourceId':'a','properties':[{'name':f,'column':f} for f in fields]},
                    {'name':'entity','table':b['id'],'dataSourceId':'b','properties':[{'name':'id','column':'id'}]}],
         'relations':[{'name':'active','from':'event','to':'entity','condition':'event.owner_ref = entity.id','cardinality':'N:1'},
                      {'name':'internal','from':'event','to':'event','condition':'event.owner_ref = event.owner_ref','cardinality':'1:1'}]}
@@ -25,8 +27,10 @@ def studio(monkeypatch):
         async def save_configuration(self,domain,value):
             configuration.clear();configuration.update(deepcopy(value));return deepcopy(value)
         async def unbind_source(self,domain,sid):return {'domain':domain,'objects':[],'relations':[],'sourcePackageRefs':[]}
-    for identifier,status,card in [('pending','pending','N:1'),('uncertain','pending','unknown'),('disabled','disabled','N:1')]:
-        record=_candidate('a','b',a,['owner_ref'],b,['id'],'cross_source',[],status=status,domain='fixture')
+    for identifier,status,card,field in [('pending','pending','N:1','manager_ref'),
+                                          ('uncertain','pending','unknown','checker_ref'),
+                                          ('disabled','disabled','N:1','creator_ref')]:
+        record=_candidate('a','b',a,[field],b,['id'],'cross_source',[],status=status,domain='fixture')
         record.update(id=identifier,cardinality=card)
         repository.replace_candidates([record],tables_digest([a]),tables_digest([b]))
     monkeypatch.setattr(database_routes,'modeling_service',service)
@@ -45,11 +49,11 @@ def test_cross_review_list_excludes_internal_and_retains_all_states(studio):
 
 def test_cross_edit_activates_pending_and_preserves_internal_relations(studio):
     client,configuration,repository=studio
-    relation={'name':'fixed','from':'event','to':'entity','cardinality':'N:1','condition':'event.owner_ref = entity.id'}
+    relation={'name':'fixed','from':'event','to':'entity','cardinality':'N:1','condition':'event.manager_ref = entity.id'}
     response=client.put('/api/v1/ontology/configurations/fixture/relationships/pending',json=relation)
     assert response.status_code==200,response.text
     assert repository.memory_candidates['pending']['status']=='accepted'
-    assert repository.memory_candidates['pending']['key_pairs']==[{'source':'owner_ref','target':'id'}]
+    assert repository.memory_candidates['pending']['key_pairs']==[{'source':'manager_ref','target':'id'}]
     assert any(r['name']=='internal' for r in configuration['relations'])
 
 
@@ -81,6 +85,27 @@ def test_manual_condition_survives_disable_and_enable(studio):
     assert all(r['name']!='active' for r in configuration['relations'])
     assert client.post(root+identifier+'/decision',json={'action':'enable'}).status_code==200
     assert configuration['relations'][-1]['condition']==relation['condition']
+
+
+def test_reverse_alias_does_not_reappear_after_disable_and_filters_stay_distinct(studio):
+    client, configuration, _ = studio
+    root = '/api/v1/ontology/configurations/fixture/relationships'
+    duplicate = {'name': 'auto', 'from': 'entity', 'to': 'event', 'cardinality': '1:N',
+                 'condition': 'entity.id = event.owner_ref', 'metadata': {'candidateId': 'auto'}}
+    filtered = {**duplicate, 'name': 'filtered', 'metadata': {},
+                'condition': 'event.owner_ref = entity.id AND event.owner_ref IS NOT NULL'}
+    configuration['relations'].extend([duplicate, filtered])
+    result = client.get(root).json()
+    assert {r['id'] for r in result['items'] if r['status'] == 'accepted'} == {'active', 'filtered'}
+    assert client.put(root + '/pending', json={**duplicate, 'name': 'new'}).status_code == 409
+    assert client.post(root + '/active/decision', json={'action': 'disable'}).status_code == 200
+    assert {r['name'] for r in configuration['relations']} == {'filtered', 'internal'}
+    # Simulate a stale alias published before complete-join deduplication.
+    configuration['relations'].append(duplicate)
+    assert client.get(root).json()['counts'] == {'accepted': 1, 'pending': 2, 'disabled': 2}
+    assert client.post(root + '/filtered/decision', json={'action': 'disable'}).status_code == 200
+    assert [r['name'] for r in configuration['relations']] == ['internal']
+    assert client.get(root).json()['counts'] == {'accepted': 0, 'pending': 2, 'disabled': 3}
 
 
 def test_unbind_only_clears_candidates_in_current_domain(studio):

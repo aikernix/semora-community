@@ -119,6 +119,10 @@ def test_connected_context_does_not_load_an_unneeded_alternate_bridge(sources):
 
 
 def native_harness(monkeypatch,*,questions=None,program=None):
+    # This harness scripts the staged planner and its coverage schema.
+    # test_direct_sql exercises the default direct author and independent review.
+    from functools import partial
+    monkeypatch.setattr(sql_authoring, "analyse", partial(sql_authoring.analyse, direct=False))
     from helpers import harness
     w,session,execute,estimate=harness(monkeypatch)
     program=program or {'summary':'List requested identifiers','steps':[{
@@ -328,10 +332,10 @@ def test_one_business_confirmation_then_author_without_reanalysis(monkeypatch):
 
 
 def test_prompts_are_industry_neutral_and_describe_only_role_contract():
-    from semora_agent.sql_prompts import UNDERSTAND, AUTHOR, REPAIR, COVERAGE
-    for prompt in (UNDERSTAND,AUTHOR,REPAIR,COVERAGE):
+    from semora_agent.sql_prompts import UNDERSTAND, AUTHOR, REPAIR, COVERAGE, DIRECT_AUTHOR, DIRECT_COVERAGE
+    for prompt in (UNDERSTAND,AUTHOR,REPAIR,COVERAGE,DIRECT_AUTHOR,DIRECT_COVERAGE):
         assert not any(word in prompt.lower() for word in ['银行','教育','贷款','学员','课程','acct_','talk51','bank_'])
-        assert len(prompt)<1400
+        assert len(prompt)<1800
     assert all('JSON' in prompt for prompt in (AUTHOR,REPAIR,COVERAGE))
 
 

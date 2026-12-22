@@ -20,6 +20,8 @@ from .relationship_output_schema import output_format
 from .relationship_rules import REFERENCE_RULES
 from .relationship_organization import OrganizationMixin, validate_organization
 from .relationship_work import RelationshipWork, keyword_set, normalize_keyword
+from .relationship_progress import progress_items
+from .relationship_recall import missing_key_pairs
 from .relationship_failures import fatal_error, log_failure
 
 VERSION = 'keyword-discovery-v17-explicit-groups'
@@ -128,7 +130,7 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
         self.pending = {}
         self.evidence_pending = {}
         self.started_stages = set()
-        self.max_model_calls = int(os.getenv('RELATIONSHIP_MAX_MODEL_CALLS', '20000'))
+        self.max_model_calls = int(os.getenv('RELATIONSHIP_MAX_MODEL_CALLS', '50000'))
 
     def log_request(self,event,context,**values):
         logging.getLogger('semora.model').info(json.dumps({'event':event,**context,**values},ensure_ascii=False,default=str))
@@ -445,6 +447,8 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
         for i,v in enumerate(values): queue.put_nowait((i,v))
         results=[None]*len(values)
         self.state.update(stage=stage,stage_total=len(values),stage_done=0,stage_failed=0); self.save()
+        if self.progress:
+            await self.progress(stage, 0, len(values))
         fatal=asyncio.Event()
         async def worker():
             while not queue.empty() and not fatal.is_set():
@@ -469,11 +473,12 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
             if isinstance(outcome,BaseException): raise outcome
         return results
 
-    def keyword_batches(self):
+    def keyword_batches(self, *, cards=None):
         batch=[]
-        for c in sorted(self.cards.values(),key=lambda c:c['table_id']):
-            if self.focus_ids is not None and c['table_id'] not in self.focus_ids:
-                continue
+        if cards is None:
+            cards = (c for c in self.cards.values()
+                     if self.focus_ids is None or c['table_id'] in self.focus_ids)
+        for c in sorted(cards,key=lambda c:c['table_id']):
             # Reuse field-safe fragmentation for exceptionally wide tables.
             try:fragments=self.fragments(c)
             except DiscoveryIncomplete as exc:
@@ -539,8 +544,10 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
         prior = list((completed or {}).get('counts', {}))
         pending_expansion = self.scope.get('pending_expansion_keywords', [])
         keywords = keyword_set([*self.work.keywords(), *prior, *pending_expansion])
-        results = [result for keyword in sorted(keywords, key=normalize_keyword)
-                   if (result := self.retrieve_scoped(keyword)) is not None]
+        results = []
+        async for keyword in progress_items(sorted(keywords, key=normalize_keyword), 'retrieving_keywords', self.progress):
+            if (result := self.retrieve_scoped(keyword)) is not None:
+                results.append(result)
         expanded = [r['keyword'] for r in results if r['keyword'] in pending_expansion and r['total'] >= 2]
         self.commit_expansion(expanded)
         self.scope['pending_expansion_keywords'] = [
@@ -960,7 +967,11 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
     async def discover(self):
         if self.stage_result('retrieval') is None: raise DiscoveryIncomplete('retrieval_stage_not_completed')
         completed=self.stage_result('discovery')
-        if completed is not None and completed.get('complete',True) and not self.incomplete_units(): return completed['proposals']
+        if completed is not None and completed.get('complete',True) and not self.incomplete_units():
+            if completed.get('key_pairs_checked'):
+                return completed['proposals']
+            # Preserve earlier keyword and comparison work, and fill just the new gaps.
+            self.work.retry_completed('stage', digest('discovery'))
         self.clear_incomplete('comparison_inputs');self.clear_incomplete('keyword_expansion')
         proposals=self.scope.setdefault('proposals',{})
         self.recover_proposals(proposals)
@@ -971,12 +982,18 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
             arranged=await self.arranged_groups()
             groups={ids:words for ids,words in arranged.items() if digest(ids) not in analyzed|failed_this_run
                     and (self.focus_ids is None or self.focus_ids.intersection(ids))}
-            if not groups: break
+            covered = {tuple(p) for p in done}
+            missing = missing_key_pairs(self.cards, arranged, covered, self.focus_ids) if wave == 0 else []
+            if not groups and not missing: break
             self.scope['group_count']=len(analyzed)+len(groups)
             threshold=max(1,int(os.getenv('RELATIONSHIP_AGENT_GROUP_THRESHOLD','40')))
             small={ids:words for ids,words in groups.items() if len(ids)<=threshold}
             large=[(ids,words) for ids,words in groups.items() if len(ids)>threshold]
-            tasks=[];covered={tuple(p) for p in done}
+            tasks=[]
+            # Share a comparison request where possible, without introducing self-pairs
+            # or unrelated combinations between tables from different groups.
+            for start in range(0, len(missing), 20):
+                tasks.extend(self.regions(missing[start:start+20]))
             for ids,words in list(small.items()):
                 try:
                     payload={'phase':'compare','tables':[comparison_card(self.cards[t]) for t in ids]}
@@ -1025,7 +1042,8 @@ class KeywordDiscovery(OrganizationMixin, Discovery):
             if profile is not None: r['profile_statistics']=profile
         self.scope['discovery_complete']=not self.incomplete_units(); self.scope['proposal_count']=len(result)
         self.state['proposals']=result; self.state['stage']='discovery_complete'; self.save()
-        self.finish_stage('discovery',{'proposals':result,'complete':self.scope['discovery_complete']})
+        self.finish_stage('discovery',{'proposals':result,'complete':self.scope['discovery_complete'],
+                                      'key_pairs_checked':True})
         return result
 
     async def run(self):

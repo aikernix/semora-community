@@ -97,14 +97,30 @@ def test_runtime_timeouts_use_deployment_defaults_and_legacy_updates_preserve_sn
     assert repository.update(SystemSettings(query_timeout_seconds=50), "old-client").timeouts == updated.timeouts
 
 
-def test_runtime_timeouts_validate_nested_deadlines_and_probe_budget():
+def test_runtime_timeouts_validate_nested_deadlines():
     from semora_contracts import RuntimeTimeouts
 
     with pytest.raises(ValueError, match="单次模型请求总时限"):
         RuntimeTimeouts(query_delivery_seconds=401, model_request_seconds=400)
-    assert RuntimeTimeouts(model_test_seconds=67, model_test_retries=1).model_test_budget_seconds == 270
-    with pytest.raises(ValueError, match="270"):
-        RuntimeTimeouts(model_test_seconds=68, model_test_retries=1)
+
+
+def test_model_probe_settings_are_read_only_for_old_clients_and_saved_policies(monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main
+
+    legacy = {"model_test_seconds": 20, "model_test_retries": 0, "model_retries": 2}
+    saved = SystemSettings.model_validate({"timeouts": legacy})
+    assert (saved.timeouts.model_test_seconds, saved.timeouts.model_test_retries) == (30, 1)
+
+    monkeypatch.setattr(main, "settings_service", SettingsRepository(dsn=""))
+    client = TestClient(main.app)
+    response = client.put("/api/v1/settings", json={"timeouts": legacy})
+    assert response.status_code == 200
+    policy = client.get("/api/v1/settings").json()["timeouts"]
+    assert (policy["model_test_seconds"], policy["model_test_retries"]) == (30, 1)
+    assert policy["model_retries"] == 2
+
+
 
 
 def test_existing_query_and_queued_analysis_keep_their_first_timeout_policy(monkeypatch):

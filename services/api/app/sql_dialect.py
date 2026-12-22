@@ -61,7 +61,7 @@ def parse_query(sql, dialect="postgres"):
     return trees[0]
 
 
-def readonly_tree(sql, allowed_tables, dialect="postgres", *, strict_tables=False):
+def readonly_tree(sql, allowed_tables, dialect="postgres", *, strict_tables=False, protected=False):
     if "__semora_bind_" in sql:
         raise SQLIssue("SQL使用了保留参数标识")
     try:
@@ -104,6 +104,8 @@ def readonly_tree(sql, allowed_tables, dialect="postgres", *, strict_tables=Fals
                 name = ".".join(p.name for p in source.parts)
                 key = statement_table_key(source, dialect) if strict_tables else name.casefold()
                 if key not in allowed:
+                    if protected:
+                        raise PermissionError("查询包含当前范围外的表")
                     raise SQLIssue("引用了当前步骤资料范围外的表：" + name)
     return tree
 
@@ -191,11 +193,11 @@ def validate_grouping(tree, objects):
             )
 
 
-def compile_step(step, ontology, results=None, *, template=False, row_limit=1000, result_keys=None):
+def compile_step(step, ontology, results=None, *, template=False, row_limit=1000, result_keys=None, protected=False):
     results = results or {}
+    dialect = step_dialect(step)
     if step.engine == "local":
         allowed = list(results)
-        dialect = "duckdb"
         source_label = "结果合并"
     else:
         allowed = [
@@ -203,10 +205,9 @@ def compile_step(step, ontology, results=None, *, template=False, row_limit=1000
             for o in ontology.get("objects", [])
             if (o.get("dataSourceId") or ontology.get("dataSourceId")) == step.data_source_id
         ]
-        dialect = dialect_for(step.data_source_id)
         source_label = datasource_service.repository.get(step.data_source_id).name
-    scoped = step.engine == "source" and step.data_source_id in ontology.get("queryScopedSources", ())
-    tree = readonly_tree(step.sql, allowed, step.dialect or "postgres", strict_tables=scoped)
+    scoped = step.engine == "source" and (protected or step.data_source_id in ontology.get("queryScopedSources", ()))
+    tree = readonly_tree(step.sql, allowed, step.dialect or "postgres", strict_tables=scoped, protected=protected)
     if step.engine == "source":
         from .sql_column_refs import validate_physical_column_refs
 
@@ -218,9 +219,7 @@ def compile_step(step, ontology, results=None, *, template=False, row_limit=1000
     if step.engine == "source":
         from .database_profile import source_profile, validate_features
 
-        validate_features(
-            tree, source_profile(datasource_service.repository.get(step.data_source_id))
-        )
+        validate_features(tree, source_profile(datasource_service.repository.get(step.data_source_id)))
     values, markers = {}, {}
     params = dict(step.parameters)
     dynamic = {b.parameter: b for b in step.inputs}
@@ -318,7 +317,8 @@ def compile_step(step, ontology, results=None, *, template=False, row_limit=1000
                 )
     pagination_strategy="sqlglot"
     if step.engine=="source" and dialect=="oracle":
-        pagination_strategy=datasource_service.repository.get(step.data_source_id).scan_result.get("capabilities",{}).get("pagination_strategy",baseline_pagination(dialect))
+        capabilities = datasource_service.repository.get(step.data_source_id).scan_result.get("capabilities",{})
+        pagination_strategy=capabilities.get("pagination_strategy",baseline_pagination(dialect))
     try:
         tree=apply_pagination(tree,dialect,pagination_strategy)
     except ValueError as exc:
@@ -335,6 +335,8 @@ def compile_step(step, ontology, results=None, *, template=False, row_limit=1000
         for scope in traverse_scope(sqlglot.parse_one(sql, read=dialect)):
             for _, source in scope.selected_sources.values():
                 if isinstance(source, exp.Table) and statement_table_key(source, dialect) not in permitted:
+                    if protected:
+                        raise PermissionError("方言转换后引用未授权表")
                     raise SQLIssue("方言转换后引用了当前步骤资料范围外的表：" + source.sql(dialect=dialect))
     if step.engine == "source":
         sql = sql.replace("%", "%%")

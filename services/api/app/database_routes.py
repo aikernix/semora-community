@@ -1,5 +1,8 @@
 """Database extension APIs. Existing source IDs and synchronous scan remain compatible."""
 import asyncio
+from .relationship_normalization import join_signature
+from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import io
 import json
@@ -22,10 +25,46 @@ from .relationship_progress import public_analysis_job
 
 router=APIRouter(prefix="/api/v1")
 TASKS={}
+_deleting = set()
+_active_requests = Counter()
 
 def source(identifier):
+    if identifier in _deleting:
+        raise HTTPException(409, "数据源正在删除，请刷新后重试。")
     try:return datasource_service.repository.get(identifier)
     except KeyError:raise HTTPException(404,"数据源不存在") from None
+
+
+@contextmanager
+def source_request(identifier):
+    """Track synchronous scans and connection tests while they await the executor."""
+    source(identifier)
+    _active_requests[identifier] += 1
+    try:
+        yield
+    finally:
+        _active_requests[identifier] -= 1
+        if not _active_requests[identifier]:
+            del _active_requests[identifier]
+
+
+@contextmanager
+def deleting_source(identifier):
+    # These tasks live in this worker, outside the ontology service's database checks.
+    from . import capability_service, dictionary_routes
+
+    item = source(identifier)
+    scan = item.scan_result.get("scan_job") or {}
+    if (identifier in _active_requests or scan.get("id") in TASKS
+            or identifier in capability_service.TASKS
+            or dictionary_routes.jobs.get(identifier, {}).get("state") == "running"):
+        raise HTTPException(409, "该数据源仍有任务在运行，请等待完成后再删除。")
+    _deleting.add(identifier)
+    try:
+        yield
+    finally:
+        _deleting.discard(identifier)
+
 
 async def executor_request(method, path, **kwargs):
     executor=datasource_service.executor
@@ -300,14 +339,9 @@ async def _write_manual_relation(identifier, body, candidate_id=None):
         raise HTTPException(409, "关联分析正在运行，请先取消任务再编辑")
     _, pairs, _ = _validated_manual_candidate(identifier, body)
     async with modeling_service.source_locks.setdefault(identifier, asyncio.Lock()):
-        try:
-            records = list(modeling_service.repository.get_package(identifier)["payload"].get("relationshipRecords", []))
-        except KeyError:
-            records = []
-        previous = next((r for r in records if r["id"] == candidate_id), None)
-        if candidate_id and previous is None:
-            previous=next((r for r in modeling_service.repository.list_candidates(identifier,'single_source')
-                           if r['id']==candidate_id and _relationship_status(r) in {'pending','disabled'}),None)
+        saved = modeling_service.repository.list_candidates(identifier, "single_source")
+        previous = next((r for r in saved if r["id"] == candidate_id
+                         and _relationship_status(r) != "excluded"), None)
         table_map = modeling_service.effective_tables(source(identifier))
         if candidate_id and (not previous or any(previous[f'{side}_table_id'] not in table_map
                                                 for side in ('source', 'target'))):
@@ -328,7 +362,12 @@ async def _write_manual_relation(identifier, body, candidate_id=None):
             "research_pending": False, "review_required": False, "review_reasons": [],
             "condition_template": {"operator": "and_equals", "guards": guards},
             "evidence": [{"kind": "manual", "reason": "用户配置"}]}
-        await _save_source_relations(identifier, [r for r in records if r["id"] != candidate_id] + [record])
+        signature = join_signature(record)
+        if any(r["id"] != candidate_id and r["status"] in {"accepted", "disabled"}
+               and join_signature(r) == signature for r in saved):
+            raise HTTPException(409, "相同条件的关联关系已存在，请编辑或启用已有关系")
+        records = [r for r in saved if r["id"] != candidate_id and r["status"] == "accepted"]
+        await _save_source_relations(identifier, [*records, record])
         schema_hash = tables_digest(source(identifier).scan_result.get("tables") or [])
         modeling_service.repository.replace_candidates([record], schema_hash, schema_hash)
         return _relationship_view(record)
@@ -720,7 +759,7 @@ async def edit_domain_relationship(domain:str,identifier:str,body:dict):
 
 @router.post('/ontology/configurations/{domain}/relationships/{identifier}/decision')
 async def decide_domain_relationship(domain:str,identifier:str,body:RelationshipDecision):
-    from .domain_relationships import review_rows,records_for_domain,save_domain_relation,manual_record,KNOWN_CARDINALITIES
+    from .domain_relationships import canonical_relations,review_rows,records_for_domain,save_domain_relation,manual_record,KNOWN_CARDINALITIES
     ensure_domain_idle(domain)
     configuration=await ontology_service.get_configuration(domain)
     effective=await ontology_service.get_configuration(domain,effective=True)
@@ -732,9 +771,10 @@ async def decide_domain_relationship(domain:str,identifier:str,body:Relationship
         if row['relation'].get('cardinality') not in KNOWN_CARDINALITIES:
             raise HTTPException(409,'关联基数未确定，请先编辑并选择明确基数')
         return await save_domain_relation(domain,identifier,row['relation'],configuration,modeling_service,ontology_service)
-    record=records_for_domain(configuration,domain,modeling_service).get(identifier)
+    saved_records = records_for_domain(configuration, domain, modeling_service)
+    record = saved_records.get(identifier)
     if record is None:record=manual_record(row['relation'],configuration,domain,modeling_service,identifier)
-    configuration['relations']=[r for r in configuration.get('relations',[]) if r.get('metadata',{}).get('candidateId')!=identifier
+    configuration['relations']=[r for r in canonical_relations(configuration, saved_records.values()) if r.get('metadata',{}).get('candidateId')!=identifier
                                 and r['name']!=row['relation']['name']]
     result=await ontology_service.save_configuration(domain,configuration)
     record={**record,'status':'disabled','reviewed_by':'data-steward','research_pending':False,

@@ -112,5 +112,5 @@ def test_answers_are_saved_before_a_followup_model_failure(monkeypatch):
     assert run.status == RunStatus.FAILED
     assert run.user_answers[0].value == "User supplied scope"
     assert run.clarification_history[0]["stage"] == "business"
-    assert "model offline" in run.error
+    assert "model offline" not in run.error and run.id in run.error
     execute.assert_not_awaited()

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import re
+import hashlib
 import os
 from typing import Any
 from urllib.parse import quote
@@ -27,7 +30,7 @@ class WeKnoraClient:
 
     def _ensure_configured(self) -> None:
         if not self.base_url or not self.api_key:
-            raise KnowledgeCoreError("WeKnora 未配置：请在知识库的连接配置中填写服务地址和 API Key")
+            raise KnowledgeCoreError("知识服务尚未初始化，请联系管理员检查联合安装配置")
 
     @staticmethod
     def _unwrap(payload: Any) -> Any:
@@ -46,8 +49,11 @@ class WeKnoraClient:
         self._ensure_configured()
         headers = dict(kwargs.pop("headers", {}))
         headers.update({"X-API-Key": self.api_key, "Accept": "application/json"})
+        from semora_agent.timeout_policy import task_timeouts
+        policy = task_timeouts()
         try:
-            async with httpx.AsyncClient(timeout=60, transport=self._transport) as client:
+            async with httpx.AsyncClient(timeout=policy.model_request_seconds if policy else 60,
+                                         transport=self._transport) as client:
                 response = await client.request(
                     method,
                     f"{self.base_url}/{endpoint.lstrip('/')}",
@@ -55,6 +61,8 @@ class WeKnoraClient:
                     **kwargs,
                 )
                 response.raise_for_status()
+                if response.status_code == 204:
+                    return {}, {}
                 payload = response.json()
                 return self._unwrap(payload), payload
         except KnowledgeCoreError:
@@ -94,6 +102,8 @@ class WeKnoraClient:
                 "name": row.get("name") or "未命名知识库",
                 "description": row.get("description") or "",
                 "documents": row.get("knowledge_count", 0),
+                "wiki": bool((row.get("indexing_strategy") or {}).get("wiki_enabled")),
+                "type": row.get("type", "document"),
                 "chunks": row.get("chunk_count", 0),
                 "status": "processing" if row.get("is_processing") else "ready",
                 "provider": self.provider,
@@ -102,9 +112,19 @@ class WeKnoraClient:
             if isinstance(row, dict)
         ]
 
-    async def create_knowledge_base(self, name: str, description: str) -> dict[str, Any]:
+    async def create_knowledge_base(self, name: str, description: str, model_id: str | None = None) -> dict[str, Any]:
+        if not model_id:
+            data, _ = await self._request("POST", "/knowledge-bases", json={
+                "name": name, "description": description,
+            })
+            return data if isinstance(data, dict) else {}
         data, _ = await self._request(
-            "POST", "/knowledge-bases", json={"name": name, "description": description, "type": "document"}
+            "POST", "/knowledge-bases", json={
+                "name": name, "description": description, "type": "document",
+                "summary_model_id": model_id, "wiki_config": {"auto_generate": True},
+                "indexing_strategy": {"wiki_enabled": True, "graph_enabled": False,
+                                      "keyword_enabled": False, "vector_enabled": False},
+            }
         )
         return data if isinstance(data, dict) else {}
 
@@ -137,14 +157,24 @@ class WeKnoraClient:
         return data if isinstance(data, dict) else {"document_id": document_id, "state": "queued"}
 
     async def download_document(self, document_id: str) -> tuple[bytes, str, str, str]:
-        raise KnowledgeCoreError("WeKnora Adapter 暂不代理原文下载，请在 WeKnora 中查看原文")
+        document = await self.get_knowledge(document_id)
+        try:
+            async with httpx.AsyncClient(timeout=60, transport=self._transport) as client:
+                response = await client.get(f"{self.base_url}/knowledge/{document_id}/download",
+                                            headers={"X-API-Key": self.api_key})
+                response.raise_for_status()
+                content = response.content
+        except httpx.HTTPError as exc:
+            raise KnowledgeCoreError("无法下载该文档") from exc
+        return (content, document.get("file_name") or "document", "application/octet-stream",
+                hashlib.sha256(content).hexdigest())
 
     async def upload_document(self, kb_id: str, filename: str, content: bytes, content_type: str) -> dict[str, Any]:
         data, _ = await self._request(
             "POST",
             f"/knowledge-bases/{kb_id}/knowledge/file",
             files={"file": (filename, content, content_type or "application/octet-stream")},
-            data={"enable_multimodel": "true"},
+            data={"enable_multimodel": "false"},
         )
         return data if isinstance(data, dict) else {}
 
@@ -179,22 +209,81 @@ class WeKnoraClient:
         return evidence
 
     async def _wiki_search(self, kb_id: str, query: str, limit: int = 10) -> list[dict[str, Any]]:
-        data, _ = await self._request(
-            "GET",
-            f"/knowledgebase/{kb_id}/wiki/search",
-            params={"q": query, "limit": limit},
-        )
-        if isinstance(data, dict):
-            rows = data.get("pages") or data.get("results") or []
+        from .wiki_aliases import aliases
+
+        # Callers escape the literal for the core regex endpoint. The page list
+        # uses SQL literal matching instead and includes the aliases column.
+        term = re.sub(r"\\(.)", r"\1", query).strip().casefold()
+        path = f"/knowledgebase/{kb_id}/wiki/"
+        async def by_alias():
+            try:
+                data, _ = await self._request("GET", path + "pages", timeout=3, params={
+                    "query": term, "status": "published", "page": 1, "page_size": 50})
+                return data.get("pages", []) if isinstance(data, dict) else []
+            except KnowledgeCoreError:
+                return []
+
+        full, extra = await asyncio.gather(
+            self._request("GET", path + "search", params={"q": query, "limit": limit}),
+            by_alias(), return_exceptions=True)
+        if isinstance(full, BaseException):
+            if not isinstance(full, KnowledgeCoreError) or not extra:
+                raise full
+            data = []
         else:
-            rows = data if isinstance(data, list) else []
-        return [item for item in rows if isinstance(item, dict)]
+            data, _ = full
+        rows = (data.get("pages") or data.get("results") or []) if isinstance(data, dict) else data
+        ranked = {}
+        for group, alias_only in ((rows, False), (extra, True)):
+            for item in group if isinstance(group, list) else []:
+                if (not isinstance(item, dict) or not item.get("slug")
+                        or item.get("knowledge_base_id", kb_id) != kb_id or item.get("kb_id", kb_id) != kb_id
+                        or item.get("status", "published") != "published" or item.get("deleted_at")):
+                    continue
+                title = (item.get("title") or "").strip().casefold()
+                names = [x.strip().casefold() for x in aliases(item)]
+                score = (4 if term == title else 3 if term in names else 2 if term in title
+                         else 1 if any(term in x for x in names) else 0)
+                if alias_only and not score:
+                    continue
+                slug = item["slug"]
+                if slug not in ranked or score > ranked[slug][0]:
+                    ranked[slug] = (score, item)
+        # One bounded hop from an entity alias to its companion definitions.
+        # Only use a canonical name explicitly present in both the title and aliases.
+        stems = []
+        for score, page in ranked.values():
+            if score == 3 and page.get("page_type") == "entity":
+                stems.extend(a for a in aliases(page) if 3 <= len(a) <= 32
+                             and page["title"].startswith(a) and a.casefold() != term)
+        for stem in sorted(set(stems), key=lambda s: (-len(s), s))[:2]:
+            try:
+                related, _ = await self._request("GET", path + "search", timeout=2,
+                                                 params={"q": re.escape(stem), "limit": 10})
+            except KnowledgeCoreError:
+                continue
+            for page in related.get("pages", []) if isinstance(related, dict) else []:
+                if (not isinstance(page, dict) or page.get("page_type") != "concept"
+                        or not (page.get("title") or "").startswith(stem)
+                        or page.get("knowledge_base_id", kb_id) != kb_id or page.get("kb_id", kb_id) != kb_id
+                        or page.get("status", "published") != "published" or page.get("deleted_at")
+                        or not page.get("slug")):
+                    continue
+                if ranked.get(page["slug"], (0,))[0] < 3:
+                    ranked[page["slug"]] = (3, {**page, "_related_alias": term})
+
+        order = sorted(ranked.values(), key=lambda pair: (-pair[0], pair[1].get("page_type") != "concept"))
+        return [row for _, row in order[:limit]]
 
     async def _wiki_page(self, kb_id: str, slug: str) -> dict[str, Any]:
+        if any(segment in ("", ".", "..") for segment in slug.split("/")):
+            raise KnowledgeCoreError("知识页面路径无效")
         data, _ = await self._request(
             "GET",
             f"/knowledgebase/{kb_id}/wiki/pages/{quote(slug, safe='/')}",
         )
+        if isinstance(data, dict) and (data.get("knowledge_base_id", kb_id) != kb_id or data.get("kb_id", kb_id) != kb_id):
+            raise KnowledgeCoreError("知识页面归属不一致")
         return data if isinstance(data, dict) else {}
 
     @staticmethod
@@ -220,10 +309,16 @@ class WeKnoraClient:
         selected_ids = list(dict.fromkeys(kb_ids or []))
         if not selected_ids:
             raise KnowledgeCoreError("请先选择需要检索的知识库")
-        result = await retrieve_knowledge(structured_model, query, selected_ids, client=self)
+        from semora_agent.timeout_policy import bind_timeouts, task_timeouts
+        from .settings import settings_service
+
+        with bind_timeouts(task_timeouts() or settings_service.get().timeouts):
+            result = await retrieve_knowledge(structured_model, query, selected_ids, client=self)
         keywords = result.packet["knowledge_keywords"]
         pages = result.packet["knowledge"]
         summary = f"使用 {len(keywords)} 个检索词逐词搜索，读取 {len(pages)} 个相关页面。"
+        if missing := result.packet.get("knowledge_unverified"):
+            summary += " 未核实条件：" + "、".join(missing) + "。"
         if not pages:
             summary += "本次未取得可用页面，不据此判断知识库没有相关资料。"
         if result.packet.get("knowledge_warning"):

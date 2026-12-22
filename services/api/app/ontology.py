@@ -70,6 +70,9 @@ class OntologyCoreClient:
     async def create_domain(self, domain: str, name: str) -> dict[str, Any]:
         return await self._request("POST", "/api/v1/ontology/domains", json={"domain": domain, "name": name})
 
+    async def rename_domain(self, domain: str, name: str) -> dict[str, str]:
+        return await self._request("PATCH", f"/api/v1/ontology/domains/{domain}", json={"name": name})
+
     async def delete_domain(self, domain: str) -> dict[str, bool]:
         return await self._request("DELETE", f"/api/v1/ontology/domains/{domain}")
 

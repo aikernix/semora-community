@@ -40,7 +40,8 @@ def test_table_catalog_is_paginated_from_persisted_snapshot():
 def test_relation_review_disable_enable_and_manual_edit(monkeypatch):
     tables = [
         _table("public.entity", "entity", [("id", "bigint")], ["id"]),
-        _table("public.event", "event", [("id", "bigint"), ("entity_id", "bigint")], ["id"]),
+        _table("public.event", "event", [(field, "bigint") for field in
+               ("id", "entity_id", "creator", "modifier", "owner", "contact")], ["id"]),
     ]
     source_repository = DataSourceRepository(dsn="")
     record = DataSourceRecord(
@@ -80,6 +81,12 @@ def test_relation_review_disable_enable_and_manual_edit(monkeypatch):
         "status": "pending",
         "domain": None,
     }
+    # Each workflow below must exercise a separate mapping. Same-join duplicates
+    # would be hidden by a prior approval or an explicit disable.
+    def role(field):
+        return {**candidate, 'source_columns': [field], 'key_pairs': [{'source': field, 'target': 'id'}]}
+
+    candidate = role('creator')
     modeling_repository.replace_candidates([candidate], schema_hash, schema_hash)
     monkeypatch.setattr(database_routes, "datasource_service", source_service)
     monkeypatch.setattr(database_routes, "modeling_service", modeling)
@@ -142,21 +149,22 @@ def test_relation_review_disable_enable_and_manual_edit(monkeypatch):
     assert client.get('/api/v1/datasources/source/relationships?status=disabled').json()['total']==1
     enabled=client.post('/api/v1/datasources/source/relationships/candidate/decision',json={'action':'enable'})
     assert enabled.status_code==200 and enabled.json()['status']=='accepted'
-    second={**candidate,'id':'candidate-2','status':'unresolved','research_pending':True}
+    second={**role('modifier'),'id':'candidate-2','status':'unresolved','research_pending':True}
     modeling_repository.replace_candidates([second],schema_hash,schema_hash)
     refused=client.post('/api/v1/datasources/source/relationships/candidate-2/decision',json={'action':'reject'})
     assert refused.status_code==200 and refused.json()['status']=='disabled'
     assert modeling_repository.memory_candidates['candidate-2']['reviewed_by']=='data-steward'
-    pending={**candidate,'id':'editable-pending','status':'unresolved','research_pending':True}
+    pending={**role('owner'),'id':'editable-pending','status':'unresolved','research_pending':True}
     modeling_repository.replace_candidates([pending],schema_hash,schema_hash)
     before=len(modeling_repository.get_package('source')['payload']['relations'])
-    edited_pending=client.put('/api/v1/datasources/source/relationships/editable-pending',json=body)
+    edited_pending=client.put('/api/v1/datasources/source/relationships/editable-pending',
+                              json={**body, 'key_pairs': pending['key_pairs']})
     assert edited_pending.status_code==200,edited_pending.text
     assert edited_pending.json()['status']=='accepted'
     assert modeling_repository.memory_candidates['editable-pending']['evidence_grade']=='manual'
     assert modeling_repository.memory_candidates['editable-pending']['research_pending'] is False
     assert len(modeling_repository.get_package('source')['payload']['relations'])==before+1
-    unknown={**candidate,'id':'unknown-pending','status':'pending','cardinality':'unknown'}
+    unknown={**role('contact'),'id':'unknown-pending','status':'pending','cardinality':'unknown'}
     modeling_repository.replace_candidates([unknown],schema_hash,schema_hash)
     writes=len(ontology.published)
     blocked=client.post('/api/v1/datasources/source/relationships/unknown-pending/decision',json={'action':'approve'})
@@ -167,7 +175,8 @@ def test_relation_review_disable_enable_and_manual_edit(monkeypatch):
     rejected_unknown=client.post('/api/v1/datasources/source/relationships/unknown-pending/decision',json={'action':'reject'})
     assert rejected_unknown.status_code==200 and rejected_unknown.json()['status']=='disabled'
     assert client.post('/api/v1/datasources/source/relationships/unknown-pending/decision',json={'action':'enable'}).status_code==409
-    fixed=client.put('/api/v1/datasources/source/relationships/unknown-pending',json={**body,'cardinality':'N:1'})
+    fixed=client.put('/api/v1/datasources/source/relationships/unknown-pending',
+                     json={**body,'cardinality':'N:1','key_pairs':unknown['key_pairs']})
     assert fixed.status_code==200 and fixed.json()['status']=='accepted'
 
 

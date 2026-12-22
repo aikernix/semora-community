@@ -202,7 +202,7 @@ class Discovery:
             phase = payload['phase']
 
             def reserve():
-                if self.metrics['calls'] + self.metrics.get('research_calls', 0) >= int(os.getenv('RELATIONSHIP_MAX_MODEL_CALLS', '20000')):
+                if self.metrics['calls'] + self.metrics.get('research_calls', 0) >= int(os.getenv('RELATIONSHIP_MAX_MODEL_CALLS', '50000')):
                     raise DiscoveryIncomplete('model_call_budget_exhausted')
                 self.metrics['calls'] += 1
                 self.metrics[f'{phase}_calls'] = self.metrics.get(f'{phase}_calls', 0) + 1

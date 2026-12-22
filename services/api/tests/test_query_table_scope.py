@@ -3,7 +3,6 @@ from types import SimpleNamespace
 import pytest
 from semora_contracts import OntologySnapshotRef, SQLProgramStep
 
-from app.datasources import datasource_service
 from app.datasource_modeling import ModelingRepository
 from app.query_table_scope import QueryTableOutOfScope, keep_pinned_scope, project_query_tables
 from app.sql_dialect import SQLIssue, compile_step
@@ -57,15 +56,17 @@ def test_query_pins_scope_for_catalog_joins_and_subsequent_refresh():
 
 
 def test_query_compiler_rejects_excluded_tables_even_with_case_collision_and_ctes(monkeypatch):
-    source = SimpleNamespace(type="postgresql", name="test source", scan_result={})
-    monkeypatch.setattr(datasource_service.repository, "get", {"online": source}.get)
+    from app.datasources import DataSourceRecord, DataSourceRepository, datasource_service
+    repo = DataSourceRepository()
+    repo.save(DataSourceRecord('source', 'Source', 'postgresql', 'TEST_SOURCE'))
+    monkeypatch.setattr(datasource_service, "repository", repo)
     ontology = {
-        "dataSourceId": "online",
-        "queryScopedSources": ["online"],
-        "objects": [{"name": "kept", "table": "public.Report", "dataSourceId": "online",
+        "dataSourceId": "source",
+        "queryScopedSources": ["source"],
+        "objects": [{"name": "kept", "table": "public.Report", "dataSourceId": "source",
                      "properties": [{"name": "id", "column": "id"}]}],
     }
-    step = SQLProgramStep(name="one", purpose="读取记录", engine="source", data_source_id="online",
+    step = SQLProgramStep(name="one", purpose="读取记录", engine="source", data_source_id="source",
                           dialect="postgres", sql='SELECT id FROM public."Report"', output_columns=["id"])
     assert 'public."Report"' in compile_step(step, ontology).physical_sql
     for sql in ('SELECT id FROM public.report', 'SELECT id FROM public.excluded',

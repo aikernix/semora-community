@@ -1,7 +1,6 @@
 """Bounded post-query conclusions; unavailable narration never discards results."""
 
 import asyncio
-from copy import copy
 import json
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -36,10 +35,9 @@ def summary_packet(workflow, run):
     program = run.plan.sql_program if run.plan else None
     labels = program.steps[-1].output_labels if program and program.steps else {}
     session = workflow.store.sessions.get(run.session_id)
+    history = (run.continuation or {}).get("question_history")
     original = (session.requirement_form.get("objective") if session else None) or (
-        run.continuation.question_history[0]
-        if run.continuation and run.continuation.question_history
-        else run.question
+        history[0] if history else run.question
     )
     scope = run.requirement or run.requirement_draft
     packet = {
@@ -102,18 +100,12 @@ async def summarize_result(workflow, run):
         workflow.emit(run, "result.summary.started", RunStatus.EXPLAINING,
                       {"summary": "正在根据实际查询结果整理业务结论"}, "result_summarizer")
         try:
-            # The shared model configuration is unchanged; this optional call
-            # has one attempt and its own short deadline, without a ReAct loop.
-            model = copy(workflow.model)
-            model.request_retries = 0
-            model.timeout_seconds = SUMMARY_TIMEOUT_SECONDS
-            from semora_agent.timeout_policy import bind_timeouts
+            from semora_agent.timeout_policy import model_stage_budget
 
-            with bind_timeouts(None):
-                raw = await asyncio.wait_for(
-                    model.complete_json(RESULT_SUMMARY, json.dumps(summary_packet(workflow, run), ensure_ascii=False)),
-                    timeout=SUMMARY_TIMEOUT_SECONDS,
-                )
+            raw = await asyncio.wait_for(
+                workflow.model.complete_json(RESULT_SUMMARY, json.dumps(summary_packet(workflow, run), ensure_ascii=False)),
+                timeout=model_stage_budget(SUMMARY_TIMEOUT_SECONDS),
+            )
             conclusion = ResultConclusion.model_validate(raw).conclusion.strip()
             if not conclusion:
                 raise ValueError("empty conclusion")

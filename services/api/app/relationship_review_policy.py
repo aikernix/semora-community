@@ -1,5 +1,5 @@
 """Additional opinions are reserved for unresolved or contradictory evidence."""
-from .relationship_rules import MIN_REFERENCE_COVERAGE
+from .relationship_profile import proof_path, support
 
 def review_reasons(candidate, decision):
     if decision.get('query_outcome') == 'exclude':
@@ -31,15 +31,17 @@ def review_reasons(candidate, decision):
             reasons.append('target_role_context_requires_review')
         if p.get('target_context_errors'):
             reasons.append('target_role_context_unavailable')
-        from .relationship_profile import support
         facts = support(p, candidate.get('scope') == 'cross_source')
-        if p.get('method') == 'bidirectional_random_membership_v4':
-            if not facts['positive_matches']:
-                reasons.append('no_observed_matches')
-            elif not facts['high_coverage']:
-                reasons.append('partial_coverage_requires_explanation')
-        elif p.get('source_nonnull_distinct_keys', 0) and p.get('directional_coverage', 0) < MIN_REFERENCE_COVERAGE:
-            reasons.append('data_contradiction')
+        mapping = next((e for e in reversed(candidate['evidence']) if e.get("kind") == "mapping_check"), {})
+        path = proof_path(p, mapping, decision)
+        reasons.extend(mapping.get("conflicts", ()))
+        if mapping.get("competing"):
+            reasons.append("competing_targets")
+        if not path and not facts["high_coverage"]:
+            reasons.append("data_contradiction" if p.get("source_nonnull_distinct_keys") else "no_observed_matches")
+        if path == "partial_matches_with_key" or (
+                path == "qualified_key_reference" and candidate.get("scope") == "cross_source"):
+            reasons.append("reference_role_requires_review")
     contracts = [e for e in candidate['evidence'] if e.get('kind') == 'join_contract']
     if contracts and not contracts[-1].get('valid'):
         reasons.append('join_conditions_unresolved')
@@ -47,10 +49,10 @@ def review_reasons(candidate, decision):
 
 
 def structure_is_sufficient(candidate, decision):
-    """Semantic clarity is usable only with already verified coverage evidence."""
-    from .relationship_profile import support
+    """Check clarity using the same evidence paths as final confirmation."""
     profile = next((e.get('statistics', {}) for e in reversed(candidate.get('evidence', [])) if e.get('kind') == 'value_profile'), {})
-    if not support(profile, candidate.get('scope') == 'cross_source')['high_coverage']:
+    mapping = next((e for e in reversed(candidate.get("evidence", [])) if e.get("kind") == "mapping_check"), {})
+    if not proof_path(profile, mapping, decision):
         return False
     if decision.get('query_outcome') != 'usable' or not decision.get('supported'):
         return False

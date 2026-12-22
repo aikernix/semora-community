@@ -1,6 +1,7 @@
 """Sequential SQL execution and bounded, error-directed repair."""
 
 import asyncio
+import logging
 from asyncio import sleep as retry_sleep
 import re
 from semora_contracts import ExecutionResult, RunStatus
@@ -9,6 +10,7 @@ from .executor_errors import ExecutorOperationError
 from .sql_errors import SQLIssue, issue_data, repairable
 from .sql_dialect import compile_step, parse_query
 from .result_engine import local_query
+from .query_scope import require_source, restricted
 
 
 class SQLExecution:
@@ -16,24 +18,61 @@ class SQLExecution:
         self.w, self.run, self.ontology, self.settings = workflow, run, ontology, settings
         self.sql_retries = (settings.get("timeouts") or {}).get("sql_retries", 1)
 
+    async def estimate(self, step, artifact):
+        seconds = self.settings.get("explain_timeout_seconds", EXPLAIN_TIMEOUT_DEFAULT_SECONDS)
+        for attempt in range(self.sql_retries + 1):
+            try:
+                require_source(self.run, artifact.data_source_id)
+                async with asyncio.timeout(seconds + EXECUTOR_HTTP_GRACE_SECONDS):
+                    return await self.w.estimate(
+                        artifact.physical_sql, artifact.parameters, artifact.data_source_id, seconds
+                    )
+            except (TimeoutError, ExecutorOperationError) as error:
+                exc = (ExecutorOperationError("timeout", diagnostic={"timeout_origin": "system"})
+                       if isinstance(error, TimeoutError) else error)
+                if not exc.retryable or attempt >= self.sql_retries:
+                    if exc.retryable:
+                        self.failed_step(step, exc, "explain", attempts=attempt + 1)
+                    raise exc
+                await self.wait_retry(step, exc, "explain", attempt + 1, seconds)
+
+    async def wait_retry(self, step, exc, stage, number, seconds):
+        label = "执行计划预检" if stage == "explain" else "SQL执行"
+        if self.run.agent_memory.get("user_cancelled"):
+            raise asyncio.CancelledError()
+        self.w.emit(self.run, "source.step.retry", self.run.status, {
+            **exc.public(), "step": step.name, "error_stage": stage, "attempt": number + 1,
+            "max_attempts": self.sql_retries + 1, "retryable": True,
+            "retries_remaining": self.sql_retries - number + 1, "delay_seconds": 1,
+            "timeout_seconds": seconds,
+            "summary": f"{label}暂未完成，1 秒后重试当前步骤（第{number + 1}次，共{self.sql_retries + 1}次）",
+        }, "executor")
+        await retry_sleep(1)
+        if self.run.agent_memory.get("user_cancelled"):
+            raise asyncio.CancelledError()
+
     def failed_step(self, step, exc, stage, *, attempts=1):
         artifact = self.run.source_artifacts.get(step.name)
         seconds = (self.settings.get('explain_timeout_seconds', EXPLAIN_TIMEOUT_DEFAULT_SECONDS) if stage == 'explain'
                    else self.settings.get('query_timeout_seconds', 30))
-        data = {**issue_data(exc, stage), 'message': str(exc), 'step': step.name,
+        from .delivery import failure_message
+        message = str(exc) if isinstance(exc, (SQLIssue, ExecutorOperationError)) else failure_message(self.run, exc)
+        data = {**issue_data(exc, stage), 'message': message, 'step': step.name,
                 'step_index': self.run.plan.sql_program.steps.index(step) + 1,
                 'purpose': step.purpose, 'engine': step.engine,
                 'data_source_id': step.data_source_id,
                 'data_source_label': artifact.compilation.get('data_source_label', '') if artifact else '',
                 'sql': artifact.physical_sql if artifact else step.sql,
                 'dialect': artifact.dialect if artifact else step.dialect}
+        data.pop('diagnostic', None)
+        if isinstance(exc, ExecutorOperationError) and exc.retryable:
+            data.update(attempts=attempts, max_attempts=self.sql_retries + 1, retryable=False, retries_remaining=0)
         if data.get('error_type') == 'timeout':
             message = ('单条SQL执行超过' + format(seconds, 'g') + '秒'
                        if data.get('timeout_origin') == 'system' else 'SQL执行超时')
             if stage == 'explain':
                 message = f'数据库执行计划预检超时（{seconds:g} 秒）'
-            data.update(message=message, timeout_seconds=seconds, retryable=False,
-                        attempts=attempts, max_attempts=self.sql_retries + 1 if stage=='execution' else 1, retries_remaining=0)
+            data.update(message=message, timeout_seconds=seconds)
         self.run.agent_memory['execution_failure'] = [data]
         self.w.emit(self.run, 'source.step.failed', self.run.status, data, 'executor')
 
@@ -42,7 +81,7 @@ class SQLExecution:
         try:
             entry = record_sql_rejection(step, artifact, error, stage)
         except Exception:
-            self.run.delivery_warnings.append("本次SQL兼容性记录暂未保存，继续尝试定向修复。")
+            logging.getLogger(__name__).exception("Could not save SQL feedback for run %s", self.run.id)
             return
         if entry:
             self.w.emit(self.run, "sql.compatibility.recorded", self.run.status,
@@ -58,13 +97,18 @@ class SQLExecution:
             objects = [o for o in self.ontology.get("objects", []) if previous.engine == "source" and
                 (o.get("dataSourceId") or self.ontology.get("dataSourceId")) == previous.data_source_id]
             result_keys[previous.name] = validate_join_grain(parse_query(previous.sql, previous.dialect or "postgres"), objects, result_keys)
+        if restricted(self.run) and step.engine == "source" and (
+                step.data_source_id not in (self.run.authorization.allowed_data_source_ids or [])
+                or not any((o.get("dataSourceId") or self.ontology.get("dataSourceId")) == step.data_source_id
+                           for o in self.ontology.get("objects", []))):
+            raise PermissionError("查询步骤不属于本次业务域")
         value = compile_step(
             step,
             self.ontology,
             results,
             template=template,
             row_limit=int(self.settings.get("max_result_rows", 1000)),
-            result_keys=result_keys,
+            result_keys=result_keys, protected=restricted(self.run),
         )
         if self.run.requirement:
             value.requirement_version = self.run.requirement.version
@@ -114,10 +158,7 @@ class SQLExecution:
                     artifact = self.artifact(step, template=True)
                     self.run.source_artifacts[step.name] = artifact
                     error_stage = "explain"
-                    response = await self.w.estimate(
-                        artifact.physical_sql, artifact.parameters, artifact.data_source_id,
-                        self.settings.get("explain_timeout_seconds", EXPLAIN_TIMEOUT_DEFAULT_SECONDS),
-                    )
+                    response = await self.estimate(step, artifact)
                     if response.get("source") == "unavailable":
                         raise ExecutorOperationError("capability")
                     artifact.compilation["validation"] = {
@@ -170,10 +211,11 @@ class SQLExecution:
                 "executor",
             )
             revalidate = False
-            timeout_retries = 0
+            execution_retries = 0
             while True:
                 error_stage = "baseline_validation"
                 try:
+                    require_source(self.run, step.data_source_id if step.engine == "source" else None)
                     artifact = self.artifact(step, results)
                     self.run.source_artifacts[step.name] = artifact
                     self.run.sql = artifact
@@ -215,14 +257,12 @@ class SQLExecution:
                         if revalidate:
                             error_stage = "explain"
                             try:
-                                await self.w.estimate(
-                                    artifact.physical_sql, artifact.parameters, step.data_source_id,
-                                    self.settings.get("explain_timeout_seconds", EXPLAIN_TIMEOUT_DEFAULT_SECONDS),
-                                )
+                                await self.estimate(step, artifact)
                             except ExecutorOperationError as exc:
                                 if exc.kind != "capability":
                                     raise
                         error_stage = "execution"
+                        require_source(self.run, artifact.data_source_id)
                         result = await asyncio.wait_for(self.w.execute(
                             artifact.physical_sql,
                             artifact.parameters,
@@ -248,24 +288,22 @@ class SQLExecution:
                             + str(self.settings.get("max_result_rows", 1000))
                         )
                     break
+                except PermissionError:
+                    raise
                 except Exception as exc:
                     if isinstance(exc, TimeoutError):
                         exc = ExecutorOperationError('timeout', diagnostic={'timeout_origin': 'system'})
                     if (error_stage == 'execution' and isinstance(exc, ExecutorOperationError)
-                            and exc.kind == 'timeout' and timeout_retries < self.sql_retries):
-                        timeout_retries += 1
+                            and exc.retryable and execution_retries < self.sql_retries):
+                        execution_retries += 1
                         revalidate = False
-                        self.w.emit(self.run, 'source.step.retry', RunStatus.EXECUTING, {
-                            **exc.public(), 'step': step.name, 'attempt': timeout_retries + 1,
-                            'max_attempts': self.sql_retries + 1,
-                            'retryable': True, 'retries_remaining': self.sql_retries - timeout_retries + 1, 'delay_seconds': 1,
-                            'timeout_seconds': float(self.settings.get('query_timeout_seconds', 30)),
-                            'summary': f'本条SQL执行超时，1秒后重试（第{timeout_retries + 1}次，共{self.sql_retries + 1}次）',
-                        }, 'executor')
-                        await retry_sleep(1)
+                        await self.wait_retry(step, exc, "execution", execution_retries,
+                                              self.settings.get("query_timeout_seconds", 30))
                         continue
+                    if error_stage == "explain" and isinstance(exc, ExecutorOperationError) and exc.retryable:
+                        raise
                     if not repairable(exc):
-                        self.failed_step(step, exc, error_stage, attempts=timeout_retries + 1)
+                        self.failed_step(step, exc, error_stage, attempts=execution_retries + 1)
                         raise exc
                     if step.name in self.run.source_artifacts:
                         self.remember_rejection(step, self.run.source_artifacts[step.name], exc, error_stage)
@@ -279,7 +317,7 @@ class SQLExecution:
                     try:
                         await repair_step(self.w, self.run, step.name, issue_data(exc, error_stage))
                     except Exception as final:
-                        self.failed_step(step, final, error_stage, attempts=timeout_retries + 1)
+                        self.failed_step(step, final, error_stage, attempts=execution_retries + 1)
                         raise
                     revalidate = True
                     # The next iteration revalidates and executes the repaired

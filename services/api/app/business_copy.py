@@ -1,6 +1,7 @@
 """One optional copy edit of public strings; executable fields never leave here."""
 
 import asyncio
+from semora_agent.timeout_policy import model_stage_budget
 import json
 import re
 from pydantic import BaseModel, ConfigDict, Field
@@ -97,7 +98,7 @@ async def polish_public_text(workflow, run, value):
                     ensure_ascii=False,
                 ),
             ),
-            timeout=20,
+            timeout=model_stage_budget(20),
         )
         if revision(run) != initial:
             raise TaskSupersededError("需求已更新，丢弃过期文案")

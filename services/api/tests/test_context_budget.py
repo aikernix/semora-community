@@ -3,8 +3,9 @@ import json
 
 import pytest
 
+from semora_agent import token_budget
 from semora_agent.context_budget import prepare_context
-from semora_agent.model import ModelError
+from semora_agent.model import ContextLimitError, ModelError
 
 
 def test_repeated_evidence_is_referenced_without_changing_history_or_tool_pairs():
@@ -36,11 +37,10 @@ def test_precision_strings_and_conflicting_facts_are_preserved():
     assert stats['reused_observations'] == 0
 
 
-def test_budget_includes_tool_schema_and_never_truncates_facts(monkeypatch):
-    monkeypatch.setenv('AGENT_CONTEXT_MAX_BYTES', '1000')
+def test_budget_includes_tool_schema_and_never_truncates_facts():
     messages = [{'role': 'user', 'content': '必须保留的用户口径'}]
     with pytest.raises(ModelError, match='未截断关键事实'):
-        prepare_context(messages, [{'description': 'schema' * 300}])
+        prepare_context(messages, [{'description': 'schema' * 300}], limit_bytes=1000)
     assert messages[0]['content'] == '必须保留的用户口径'
 
 
@@ -65,14 +65,15 @@ def test_oversized_sql_knowledge_review_uses_bounded_transport_and_keeps_code_co
         "request": {"predicate": request_text}, "original_request": request_text,
         "confirmed_answers": [{"scope": "零售"}], "materials": {"knowledge": knowledge},
     }, ensure_ascii=False)
-    assert len(user.encode()) > 256_000
+    # Exercise the same reduction with either the tokenizer or its byte-based fallback.
+    original_tokens = token_budget.estimate({"messages": [{"role": "user", "content": user}]})
+    monkeypatch.setattr(token_budget, "INPUT", original_tokens * 3 // 4)
 
     def response(request):
-        calls.append(request.content)
-        assert len(request.content) <= 256_000
-        payload = json.loads(json.loads(request.content)["messages"][-1]["content"])
+        body = json.loads(request.content)
+        calls.append(body)
+        payload = json.loads(body["messages"][-1]["content"])
         if "passages" in payload:
-            assert payload["request"]["original"] == request_text
             value = {"exclude_ids": [
                 row["id"] for row in payload["passages"] if row["evidence"]["source"]["ref"].startswith("noise-")
             ]}
@@ -90,17 +91,51 @@ def test_oversized_sql_knowledge_review_uses_bounded_transport_and_keeps_code_co
     output = asyncio.run(client.complete_json("生成查询", user))
     assert "status = '01' AND grade = '04'" in output["sql"]
     assert len(calls) > 2
+    assert all(token_budget.estimate(body) <= token_budget.INPUT for body in calls)
+    excluded = set()
+    for body in calls[:-1]:
+        payload = json.loads(body["messages"][-1]["content"])
+        assert payload["request"]["original"] == request_text
+        for passage in payload["passages"]:
+            ref = passage["evidence"]["source"]["ref"]
+            if ref.startswith("noise-"):
+                excluded.add(ref)
+    final = json.loads(calls[-1]["messages"][-1]["content"])
+    retained = {row["ref"]: row["content"] for row in final["materials"]["knowledge"] if row["content"]}
+    assert retained == {row["ref"]: row["content"] for row in knowledge if row["ref"] not in excluded}
 
 
-def test_final_limit_includes_transport_envelope_and_does_not_send_oversize(monkeypatch):
+def test_final_limit_counts_envelope_and_splits_only_divisible_requests(monkeypatch):
     import asyncio
 
+    import httpx
     from test_model_requests import client_with_transport
 
-    client = client_with_transport(monkeypatch, lambda request: pytest.fail("oversized request was sent"))
-    monkeypatch.setenv("AGENT_CONTEXT_MAX_BYTES", "256000")
-    with pytest.raises(ModelError, match="未截断关键事实"):
-        asyncio.run(client.complete_json("system", "x" * 255_960))
+    monkeypatch.setenv("LLM_STREAM_ENABLED", "false")
+    user = "x" * 4096
+    messages = [{"role": "system", "content": "system"}, {"role": "user", "content": user}]
+    # The messages fit exactly, but the complete request exceeds this token budget.
+    monkeypatch.setattr(token_budget, "INPUT", token_budget.estimate({"messages": messages}))
+    sent = []
+
+    def response(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+
+    client = client_with_transport(monkeypatch, response)
+    flag = token_budget.splittable.set(True)
+    try:
+        with pytest.raises(ContextLimitError, match="分批核对"):
+            asyncio.run(client.complete_json("system", user))
+        assert not sent
+    finally:
+        token_budget.splittable.reset(flag)
+
+    # Mandatory content must survive a soft limit without truncation.
+    assert asyncio.run(client.complete_json("system", user)) == {}
+    assert len(sent) == 1
+    assert token_budget.estimate(sent[0]) > token_budget.INPUT
+    assert sent[0]["messages"] == messages
 
 
 def test_knowledge_review_retries_only_bad_batch_and_keeps_unreviewed_evidence():
@@ -137,10 +172,17 @@ def test_relevant_passages_are_compacted_again_when_first_review_leaves_them_ove
     }
     stages = []
     events = []
+    calls = []
+
+    # Leave space for the verified lines, but not the long background paragraph.
+    schema = original["materials"]["schemas"][0]["comment"]
+    base = token_budget.estimate({"messages": [{"role": "user", "content": schema}]})
+    monkeypatch.setattr(token_budget, "INPUT", base + 600)
 
     def response(request):
-        assert len(request.content) <= 256_000
-        messages = json.loads(request.content)["messages"]
+        body = json.loads(request.content)
+        calls.append(body)
+        messages = body["messages"]
         payload = json.loads(messages[-1]["content"])
         if "passages" not in payload:
             stages.append("final")
@@ -157,18 +199,21 @@ def test_relevant_passages_are_compacted_again_when_first_review_leaves_them_ove
             value = {"exclude_ids": []}
         else:
             stages.append("lines")
-            assert [row["evidence"]["line"] for row in payload["passages"]] == [background]
             value = {"exclude_ids": [99]} if stages.count("lines") == 1 else {"exclude_ids": [0]}
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(value)}}]})
 
     monkeypatch.setenv("LLM_STREAM_ENABLED", "false")
-    monkeypatch.setenv("AGENT_CONTEXT_MAX_BYTES", "256000")
     client = client_with_transport(monkeypatch, response)
     output = asyncio.run(client.complete_json(
         "生成查询", json.dumps(original, ensure_ascii=False),
         on_request_event=lambda name, data: events.append((name, data)),
     ))
     assert stages == ["passages", "lines", "lines", "final"]
+    assert all(token_budget.estimate(body) <= token_budget.INPUT for body in calls)
+    for stage, body in zip(stages, calls, strict=True):
+        if stage == "lines":
+            payload = json.loads(body["messages"][-1]["content"])
+            assert [row["evidence"]["line"] for row in payload["passages"]] == [background]
     assert "status = '01'" in output["sql"]
     assert any(name == "agent.context.knowledge_line_compacted" for name, _ in events)
     assert background in original["materials"]["knowledge"][0]["content"]

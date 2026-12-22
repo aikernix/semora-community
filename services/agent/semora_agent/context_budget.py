@@ -18,13 +18,24 @@ def encoded_size(value):
 
 
 def context_limit():
-    limit = min(256_000, int(os.getenv('AGENT_CONTEXT_MAX_BYTES', '256000')))
+    limit = int(os.getenv('AGENT_CONTEXT_MAX_BYTES', '256000'))
     if limit <= 0:
         raise ModelError('AGENT_CONTEXT_MAX_BYTES 必须大于0')
     return limit
 
 
-def prepare_context(messages, tools, limit_bytes=None, *, enforce=True):
+def _compact_json_token(match):
+    token = match.group(1)
+    if not token:
+        return ""
+    if r"\u" not in token:
+        return token
+    # Decode string tokens only: never round long decimal literals or reorder keys.
+    literal = json.dumps(json.loads(token), ensure_ascii=False)
+    return literal if literal.isascii() or not re.search(r"[\ud800-\udfff]", literal) else token
+
+
+def prepare_context(messages, tools, limit_bytes=None, *, enforce=True, compact_escapes=False):
     original_size = encoded_size({'messages': messages, 'tools': tools})
     result = copy.deepcopy(messages)
     observations = {}
@@ -38,7 +49,7 @@ def prepare_context(messages, tools, limit_bytes=None, *, enforce=True):
         except (ValueError, TypeError):
             continue
         # Preserve JSON types, all fields and array order. Never summarize facts.
-        compact = re.sub(r'("(?:\\.|[^"\\])*")|\s+', lambda match: match.group(1) or '', content)
+        compact = re.sub(r'("(?:\\.|[^"\\])*")|\s+', _compact_json_token if compact_escapes else lambda match: match.group(1) or '', content)
         message['content'] = compact
         if message.get('role') != 'tool' or not message.get('tool_call_id'):
             continue
@@ -61,6 +72,6 @@ def prepare_context(messages, tools, limit_bytes=None, *, enforce=True):
              'limit_bytes': limit, 'reused_observations': repeated}
     if limit <= 0:
         raise ModelError('上下文字节预算必须大于0')
-    if enforce and size > limit:
+    if enforce and limit_bytes is not None and size > limit:
         raise ContextBudgetError(stats)
     return result, stats

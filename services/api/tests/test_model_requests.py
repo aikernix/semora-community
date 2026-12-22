@@ -12,9 +12,85 @@ def client_with_transport(monkeypatch, handler):
     original = httpx.AsyncClient
     monkeypatch.setattr(model_module.httpx, 'AsyncClient', lambda **kwargs: original(transport=httpx.MockTransport(handler), **kwargs))
     client = StructuredModel()
-    client.base_url, client.api_key = 'https://model.example/v1', 'PRIVATE_KEY'
+    client.base_url, client.api_key = 'https://dashscope.aliyuncs.com/compatible-mode/v1', 'PRIVATE_KEY'
     client.timeout_seconds, client.request_retries = 300, 1
     return client
+
+
+def test_analysis_sampling_is_request_local_and_restored_on_failure(monkeypatch):
+    client = StructuredModel()
+    client.base_url, client.api_key = "https://example.invalid", "test"
+    sent = []
+
+    async def capture(body, *args):
+        sent.append((body["messages"][-1]["content"], body["temperature"]))
+        return {"content": "{}"}
+
+    monkeypatch.setattr(client, "_request", capture)
+
+    async def scenario():
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def analyse():
+            with pytest.raises(RuntimeError), model_module.analysis_sampling():
+                await client.complete_json("prepare", "selection")
+                entered.set()
+                await resume.wait()
+                await client.complete_messages([{"role": "user", "content": "intent"}], [])
+                raise RuntimeError("analysis stopped")
+            await client.complete_json("other", "after")
+
+        task = asyncio.create_task(analyse())
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        await client.complete_json("other", "parallel")
+        resume.set()
+        await task
+
+    asyncio.run(scenario())
+    assert sent == [("selection", 0.0), ("parallel", 0.3), ("intent", 0.0), ("after", 0.3)]
+
+
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_model_connection_retries_only_the_timed_out_step(monkeypatch, exhausted):
+    from unittest.mock import AsyncMock
+
+    from fastapi.testclient import TestClient
+    from app import main
+    from app.settings import SettingsRepository
+    from semora_contracts import RuntimeTimeouts, SystemSettings
+
+    repository = SettingsRepository(dsn="")
+    repository.update(SystemSettings(timeouts=RuntimeTimeouts(model_retries=0, query_delivery_seconds=2)), "admin")
+    monkeypatch.setattr(main, "settings_service", repository)
+    monkeypatch.setattr(model_module, "retry_sleep", AsyncMock())
+    calls = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        step = "json" if "tools" not in body else "followup" if body["tool_choice"] == "none" else "tool"
+        calls.append((step, request.extensions["timeout"]["read"]))
+        if exhausted or len(calls) % 2 == 1:
+            raise httpx.ReadTimeout("probe timeout", request=request)
+        message = {
+            "json": {"content": '{"ok":true}'},
+            "tool": {"tool_calls": [{"id": "probe", "type": "function",
+                                     "function": {"name": "semora_probe", "arguments": '{"ok":true}'}}]},
+            "followup": {"content": "semora_tool_ok"},
+        }[step]
+        return httpx.Response(200, json={"choices": [{"message": message}]})
+
+    client_with_transport(monkeypatch, respond)
+    response = TestClient(main.app).post("/api/v1/settings/model/test", json={
+        "base_url": "https://example.com/v1", "model": "test", "api_key": "test-key",
+    })
+    steps = ["json"] if exhausted else ["json", "tool", "followup"]
+    assert calls == [(step, 30) for step in steps for _ in range(2)]
+    if exhausted:
+        assert response.status_code == 422
+        assert "单次等待上限 30 秒，已重试 1 次" in response.json()["detail"]
+    else:
+        assert response.status_code == 200
+    assert repository.get().timeouts.model_retries == 0
 
 
 def test_relationship_429_waits_then_retries_only_the_failed_request(monkeypatch):
@@ -98,7 +174,7 @@ def test_payload_logging_is_off_by_default_and_scrubs_credentials_when_enabled(m
     assert not any(secret in lines[0] for secret in ['PRIVATE_PASSWORD','PRIVATE_KEY','PRIVATE_DB_PASSWORD','PRIVATE_RUNTIME_KEY','PRIVATE_REASONING'])
 
 
-@pytest.mark.parametrize('mode,expected',[('',None),('false',False),('true',True)])
+@pytest.mark.parametrize('mode,expected',[('',None),('false',False),('true',None)])
 @pytest.mark.parametrize('json_completion',[False,True])
 def test_thinking_control_applies_to_all_model_request_paths(monkeypatch,mode,expected,json_completion):
     monkeypatch.setenv('LLM_ENABLE_THINKING',mode)
@@ -112,7 +188,7 @@ def test_thinking_control_applies_to_all_model_request_paths(monkeypatch,mode,ex
     if json_completion:assert asyncio.run(client.complete_json('system','user'))=={'ok':True}
     else:asyncio.run(client.complete_messages([],[],on_request_event=lambda n,d:events.append((n,d))))
     assert len(seen)==1
-    if events:assert events[0][1]['thinking_mode']=={'':'provider_default','false':'disabled','true':'enabled'}[mode]
+    if events:assert events[0][1]['thinking_mode']=={'':'provider_default','false':'disabled','true':'provider_default'}[mode]
 
 
 def test_invalid_thinking_control_fails_before_network(monkeypatch):
@@ -376,6 +452,53 @@ def test_relation_adapter_preserves_current_json_mode_and_disabled_thinking(monk
         return httpx.Response(200,json={'choices':[{'message':{'content':'{"ok":true}'},'finish_reason':'stop'}]})
     client=client_with_transport(monkeypatch,handler)
     assert asyncio.run(complete(client,'generic',{'tables':[]}))=={'ok':True}
+
+
+@pytest.mark.parametrize('endpoint,protocol,expected',[
+    ('https://api.deepseek.com','auto',{'thinking':{'type':'disabled'}}),
+    ('https://dashscope.aliyuncs.com/compatible-mode/v1','auto',{'enable_thinking':False}),
+    ('https://api.deepseek.com.example/v1','auto',{}),
+    ('http://local.example/v1','deepseek',{'thinking':{'type':'disabled'}}),
+    ('https://api.deepseek.com','omit',{}),
+])
+def test_thinking_negotiation_uses_endpoint_and_explicit_override(monkeypatch,endpoint,protocol,expected):
+    monkeypatch.setenv('LLM_ENABLE_THINKING','false')
+    def handler(request):
+        body=json.loads(request.content)
+        assert {key:body[key] for key in ('thinking','enable_thinking') if key in body}==expected
+        return httpx.Response(200,json={'choices':[{'message':{'content':'{"ok":true}'},'finish_reason':'stop'}]})
+    client=client_with_transport(monkeypatch,handler)
+    client.base_url=endpoint
+    client.thinking_protocol=protocol
+    assert asyncio.run(client.complete_json('system','user'))=={'ok':True}
+
+
+@pytest.mark.parametrize('message,retry,reason',[
+    ('Unknown parameter: thinking',True,''),
+    ('Thinking mode does not support this tool_choice',False,'强制工具调用'),
+    ('Invalid model',False,'HTTP 400'),
+    ('The parameter thinking must be enabled',False,'HTTP 400'),
+])
+def test_thinking_fallback_only_removes_a_rejected_extension_once(monkeypatch,message,retry,reason):
+    seen=[]
+    def handler(request):
+        body=json.loads(request.content)
+        seen.append(body)
+        if len(seen)==1:
+            return httpx.Response(400,json={'error':{'message':message}})
+        return httpx.Response(200,json={'choices':[{'message':{'content':'ok'},'finish_reason':'stop'}]})
+    client=client_with_transport(monkeypatch,handler)
+    client.base_url='https://api.deepseek.com'
+    monkeypatch.setenv('LLM_ENABLE_THINKING','false')
+    if retry:
+        response=asyncio.run(client.complete_messages([],[],tool_choice='required'))
+        assert response['content']=='ok'
+        assert seen[1]=={k:v for k,v in seen[0].items() if k!='thinking'}
+    else:
+        with pytest.raises(ModelError,match=reason):
+            asyncio.run(client.complete_messages([],[],tool_choice='required'))
+        assert len(seen)==1
+    assert seen[0]['thinking']=={'type':'disabled'}
 
 
 @pytest.mark.parametrize("failure,retries_field,timeout_field", [

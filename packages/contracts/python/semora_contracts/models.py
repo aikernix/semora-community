@@ -3,9 +3,15 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any, Literal
 from uuid import uuid4
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 
-from .query_limits import EXPLAIN_TIMEOUT_DEFAULT_SECONDS, QUERY_TIMEOUT_DEFAULT_SECONDS, RESULT_DEFAULT_MIB, RESULT_DEFAULT_ROWS
+from .query_limits import (
+    EXPLAIN_TIMEOUT_DEFAULT_SECONDS,
+    MAX_CLARIFICATION_ROUNDS,
+    QUERY_TIMEOUT_DEFAULT_SECONDS,
+    RESULT_DEFAULT_MIB,
+    RESULT_DEFAULT_ROWS,
+)
 
 
 def utc_now():
@@ -176,7 +182,9 @@ class BusinessRequirements(BaseModel):
     grain: str | None = None
     data_scope: dict[str, Any] = Field(default_factory=dict)
     output_fields: list[str] = Field(default_factory=list)
-    metrics: list[str] = Field(default_factory=list)
+    metrics: list[str] = Field(
+        default_factory=list, description="用户要求返回的全部指标名称，跨粒度也要列全。与对应逻辑指标的label一致，不列辅助计算。",
+    )
     dimensions: list[str] = Field(default_factory=list)
     filters: list[str] = Field(default_factory=list)
     aggregation_rules: list[str] = Field(default_factory=list)
@@ -208,7 +216,21 @@ class LogicalMetric(BaseModel):
     id: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$", max_length=64)
     label: str = Field(min_length=1, max_length=200)
     operation: Literal["value", "count", "count_distinct", "sum", "avg", "min", "max", "derived"]
-    field_refs: list[str] = Field(default_factory=list, max_length=8)
+    field_refs: list[str] = Field(
+        default_factory=list, description="按已确认算法列全该项实际使用的属性，包含各分项、分子及分母，不把分组键误作计算项。",
+    )
+    is_output: bool = Field(
+        default=True, description="仅当指标只供中间计算、筛选或排序时填false。requirements.metrics中的指标无论展示粒度均为true。",
+    )
+    calculation_grain: Literal["global", "group", "row"] | None = Field(
+        default=None, description="该项独立的计算粒度。global为整体，group为按键分组，row为逐条记录。与最终展示粒度可不同。",
+    )
+    grain_refs: list[str] = Field(
+        default_factory=list, description="该项的分组或记录身份键，使用完整属性引用。整体指标留空。",
+    )
+    scope: str = Field(
+        default="", description="按原始需求说明该项参与计算的记录范围、条件和限制的作用时机，保留已确认算法及组成。",
+    )
 
 
 class LogicalFilter(BaseModel):
@@ -234,7 +256,9 @@ class LogicalQueryPlan(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     subject_refs: list[str] = Field(default_factory=list, max_length=8)
-    output_refs: list[str] = Field(default_factory=list, max_length=32)
+    output_refs: list[str] = Field(
+        default_factory=list, description="最终展示的属性引用和指标id。指标输出以metrics中is_output为准，系统自动补全。",
+    )
     grain_refs: list[str] = Field(default_factory=list, description="每行结果的身份或分组字段引用；使用对象.属性，复合粒度保留全部字段。")
     dimension_refs: list[str] = Field(default_factory=list, max_length=16)
     metrics: list[LogicalMetric] = Field(default_factory=list, max_length=16)
@@ -301,7 +325,7 @@ class QueryUnderstanding(BaseModel):
 class RequirementDraft(BaseModel):
     model_config = ConfigDict(extra="allow")
     clarification_stage: Literal["direction", "business"] = "business"
-    clarification_round: int = Field(default=0, ge=0, le=2)
+    clarification_round: int = Field(default=0, ge=0, le=MAX_CLARIFICATION_ROUNDS)
     version: int = 1
     summary: str
     analysis_steps: list[str] = Field(default_factory=list)
@@ -463,7 +487,8 @@ class SQLArtifact(BaseModel):
 
 
 class RuntimeTimeouts(BaseModel):
-    model_test_seconds: int = Field(default=20, ge=1, le=90)
+    # Two model calls, up to three 1800-second attempts each, plus transport grace.
+
     model_request_seconds: int = Field(default=300, ge=1, le=1800)
     query_delivery_seconds: int = Field(default=60, ge=0, le=1800)
     query_agent_seconds: int = Field(default=900, ge=1, le=7200)
@@ -472,7 +497,6 @@ class RuntimeTimeouts(BaseModel):
     relationship_profile_seconds: int = Field(default=30, ge=1, le=300)
     model_retries: int = Field(default=1, ge=0, le=2)
     delivery_retries: int = Field(default=0, ge=0, le=1)
-    model_test_retries: int = Field(default=0, ge=0, le=2)
     sql_retries: int = Field(default=1, ge=0, le=2)
 
     @model_validator(mode="after")
@@ -481,13 +505,18 @@ class RuntimeTimeouts(BaseModel):
             raise ValueError("等待模型交付的时限不能超过单次模型请求总时限")
         if self.query_agent_seconds < self.query_delivery_seconds:
             raise ValueError("需求分析总时限不能短于问数等待模型交付的时限")
-        if self.model_test_budget_seconds > 270:
-            raise ValueError("模型测试两步的最坏耗时须在 270 秒以内，请降低单步时限或重试次数")
         return self
 
+    # Keep the response compatible while ignoring old probe settings in saved policies.
+    @computed_field(return_type=int)
     @property
-    def model_test_budget_seconds(self):
-        return 2 * (self.model_test_seconds * (1 + self.model_test_retries) + self.model_test_retries)
+    def model_test_seconds(self) -> int:
+        return 30
+
+    @computed_field(return_type=int)
+    @property
+    def model_test_retries(self) -> int:
+        return 1
 
 
 class SystemSettings(BaseModel):

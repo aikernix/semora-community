@@ -33,7 +33,7 @@ def statement_table_key(table, dialect):
     return tuple(name(part) for part in table.parts)
 
 
-def project_query_tables(reference, ontology, scope_repository, datasource_repository, *, question=""):
+def project_query_tables(reference, ontology, scope_repository, datasource_repository, *, question="", protected=False):
     default = ontology.get("dataSourceId")
     source_ids = {obj.get("dataSourceId") or default for obj in ontology.get("objects", [])}
     scopes = scope_repository.relationship_scopes(sorted(source_ids - {None, ""}))
@@ -59,11 +59,11 @@ def project_query_tables(reference, ontology, scope_repository, datasource_repos
         else:
             kept.append({**obj, "dataSourceId": source_id})
     if question:
-        check_named_tables(question, excluded_tables, {obj["table"] for obj in kept})
+        check_named_tables(question, excluded_tables, {obj["table"] for obj in kept}, protected=protected)
     return _pin(reference, ontology, kept, removed, scopes)
 
 
-def check_named_tables(question, excluded, included):
+def check_named_tables(question, excluded, included, *, protected=False):
     """Identify explicit qualified names. Business-language requests still use normal selection."""
     def mentioned(table):
         parts = scope_table_key(table)
@@ -75,6 +75,8 @@ def check_named_tables(question, excluded, included):
         return re.search(r'(?<![A-Za-z0-9_$\.])' + qualified + r'(?![A-Za-z0-9_$\.])', question) is not None
 
     blocked = sorted(table for table in excluded - included if mentioned(table))
+    if blocked and protected:
+        raise QueryTableOutOfScope("查询涉及当前业务域范围外的数据表，请检查查询范围。")
     if blocked and not any(mentioned(table) for table in included):
         raise QueryTableOutOfScope(
             f'{blocked[0]} 不在数据源的选表范围内。请在「关联分析范围」加入该表后重新查询。')

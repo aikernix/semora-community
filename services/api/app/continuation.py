@@ -4,6 +4,84 @@ from __future__ import annotations
 
 import json
 
+from pydantic import ValidationError
+from semora_contracts import ConfirmedFact
+
+
+class RetryUnavailable(ValueError):
+    """No original demand could be recovered inside this user's request."""
+
+
+def is_retry(question: str) -> bool:
+    return question.strip().rstrip("。！!") in {
+        "重试", "继续", "再试一次", "重新执行", "按原口径继续",
+    }
+
+
+def _retry_request(source, session, store):
+    # Some older attempts persisted just the button's "继续". Look back only
+    # within the same owned demand if there is no original form to recover.
+    for key in reversed(session.run_ids):
+        prior = store.runs.get(key)
+        if (not prior or prior.session_id != session.id or prior.domain != session.domain
+                or store.run_actors.get(key) != session.owner_user_id):
+            break
+        previous = prior.continuation or {}
+        history = [q for q in previous.get("question_history") or []
+                   if isinstance(q, str) and q.strip() and not is_retry(q)]
+        if not previous.get("fresh_retry") and prior.question.strip() and not is_retry(prior.question):
+            history.append(prior.question)
+        if history:
+            return history, prior
+        objective = session.requirement_form.get("objective")
+        if isinstance(objective, str) and objective.strip() and not is_retry(objective):
+            return [objective], source
+        if prior.message_mode == "new":
+            break
+    raise RetryUnavailable("未找到原始查询需求，请新建查询并填写需求")
+
+
+def _submitted_answers(source):
+    answers = source.user_answers or (source.requirement.confirmed_facts if source.requirement else [])
+    if answers:
+        return [fact.model_copy(deep=True) for fact in answers]
+    # Some old rounds contain only display fragments, not complete submissions.
+    submitted = {}
+    for step in source.alignment_rounds:
+        if not isinstance(step.get("answers"), list):
+            continue
+        for answer in step["answers"]:
+            try:
+                fact = ConfirmedFact.model_validate(answer)
+            except ValidationError:
+                continue
+            if fact.question_id and fact.value:
+                submitted[fact.question_id] = fact
+    return list(submitted.values())
+
+
+def prepare_retry(run, source, session, store):
+    """Start a fresh attempt from the owner's words and explicit answers only."""
+    history, original = _retry_request(source, session, store)
+    previous = original.continuation or {}
+    run.question = "\n".join(history)
+    run.user_answers = _submitted_answers(source)
+    if original is not source and not run.user_answers:
+        run.user_answers = _submitted_answers(original)
+    run.continuation = {
+        "fresh_retry": True,
+        "source_run_id": source.id,
+        "root_run_id": previous.get("root_run_id", original.id),
+        "question_history": history,
+        "confirmed_facts": [a.model_dump(mode="json") for a in run.user_answers],
+        "legacy_confirmations": "" if run.user_answers else (
+            legacy_confirmations(original) or previous.get("legacy_confirmations", "")
+        ),
+        "clarification_history": [
+            *previous.get("clarification_history", []), *original.clarification_history,
+        ],
+    }
+
 
 def legacy_confirmations(run):
     # Older runs did not persist answers separately. Only inspect framework-built

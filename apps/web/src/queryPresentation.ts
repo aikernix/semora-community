@@ -29,8 +29,6 @@ export function businessOutcomes(events: RunEvent[]) {
     if (event.event === 'rehearsal.ready')
       put('understanding', d.questions ? '已整理待确认口径' : '已明确查询范围', d.questions ? '会影响结果的问题已集中整理，请通过确认卡片补充。' : '已整理本次统计的范围和处理方式。')
     if (event.event === 'requirement.aligned') put('confirmation', '已确认统计口径', '查询将按已确认的范围和条件执行。')
-    if (['sql.repaired', 'sql.semantic.corrected', 'query.repair.completed'].includes(event.event))
-      put('revision', '已调整查询方案', '已根据检查发现的问题调整查询，具体变化保留在执行记录中。')
     if (event.event === 'execution.completed') put('execution', '已取得查询数据', '已取得本次统计所需的数据。')
     if (event.event === 'answer.completed') put('answer', '已整理查询结果', '查询结果与业务说明已展示。')
   }

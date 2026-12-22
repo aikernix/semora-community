@@ -4,6 +4,8 @@ from copy import deepcopy
 import json
 from hashlib import sha256
 
+from semora_contracts.query_limits import MAX_CLARIFICATION_ROUNDS
+
 
 def clarification_history(run):
     """Ticket-level submissions survive retries; graph replay is not a new round."""
@@ -16,12 +18,9 @@ def clarification_policy(run):
     business_answered = any(item["stage"] == "business" for item in history)
     return {
         "answered_rounds": len(history),
-        "max_rounds": 2,
+        "max_rounds": MAX_CLARIFICATION_ROUNDS,
         "direction_allowed": not history,
-        "business_allowed": not business_answered and len(history) < 2,
-        "next_action": "interpret_answers_and_compile"
-        if business_answered
-        else "preview_all_relevant_branches",
+        "business_allowed": not business_answered and len(history) < MAX_CLARIFICATION_ROUNDS,
     }
 
 

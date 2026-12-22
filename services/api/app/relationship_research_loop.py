@@ -282,14 +282,20 @@ async def run(candidates, packet_for, fetch, model, persist, progress, *, observ
             uncertain = []
             for c in entries:
                 reasons = review_reasons(c, first.get(c['id'], {}))
-                from .relationship_profile import support
+                from .relationship_profile import proof_path
                 profile = next((e.get('statistics', {}) for e in reversed(c['evidence']) if e.get('kind') == 'value_profile'), {})
-                data_blocked = bool(profile) and not support(profile, c.get('scope') == 'cross_source')['high_coverage']
-                c['review_required'] = bool(reasons) and not data_blocked
+                mapping = next((e for e in reversed(c['evidence']) if e.get('kind') == 'mapping_check'), {})
+                decision = first.get(c['id'], {})
+                # A second opinion can clarify role or scope, not change a documented conflict.
+                changed_guards = (decision.get("additional_predicates", []) !=
+                                  c.get("condition_template", {}).get("guards", []))
+                blocked = (bool(profile) and decision.get("query_outcome") == "usable"
+                           and not changed_guards and not proof_path(profile, mapping, decision))
+                c['review_required'] = bool(reasons) and not blocked
                 c['review_reasons'] = reasons
-                c['review_policy_version'] = 'ambiguity-v2-coverage80'
+                c['review_policy_version'] = 'ambiguity-v3-catalog-evidence'
                 c['evidence'].append({'kind': 'review_policy', 'required': c['review_required'],
-                                      'reasons': reasons, 'data_gate_not_met':data_blocked, 'version':c['review_policy_version']})
+                                      'reasons': reasons, 'evidence_blocked':blocked, 'version':c['review_policy_version']})
                 if c['review_required']:
                     uncertain.append(c)
             second = await assess(uncertain, REVIEW_SYSTEM, 'independent_review') if uncertain else {}
@@ -311,6 +317,8 @@ async def run(candidates, packet_for, fetch, model, persist, progress, *, observ
 
     queue = asyncio.Queue()
     packets = []
+    if todo:
+        await progress(0, len(todo))
     for candidate in todo:
         try:
             packets.append(packet_for(candidate))
@@ -321,6 +329,8 @@ async def run(candidates, packet_for, fetch, model, persist, progress, *, observ
             if observe:
                 observe([candidate['id']], 'failed', 'relation_processing_failed')
             done += 1
+    if done:
+        await progress(done, len(todo))
     for group in relation_batches(packets, SYSTEM):
         queue.put_nowait(group)
 

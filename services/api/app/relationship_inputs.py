@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .relationship_context import protected_fields, relationship_columns
 
-FORMAT_VERSION = 'raw-relations-v2-indexes'
+FORMAT_VERSION = 'raw-relations-v3-temporal'
 
 
 def digest(value):

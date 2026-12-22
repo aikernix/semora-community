@@ -1,4 +1,5 @@
 import { computed, ref, watch, type Ref } from 'vue'
+import { hasRole } from '../auth'
 import { api } from '../api'
 import { ontologyNames } from '../ontologyNames'
 
@@ -8,7 +9,7 @@ export function useOntologyNames(domain: Ref<string>) {
   watch(domain,async value=>{
     const current=++revision
     configuration.value={};sources.value=[]
-    if(!value)return
+    if (!value || !hasRole('admin', 'analyst', 'data_steward')) return
     const results=await Promise.allSettled([api.get(`/ontology/configurations/${encodeURIComponent(value)}`),api.get('/datasources')])
     if(current!==revision)return
     if(results[0].status==='fulfilled')configuration.value=results[0].value.data

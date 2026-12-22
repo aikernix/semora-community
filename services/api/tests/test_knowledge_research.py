@@ -20,6 +20,8 @@ def setup_retrieval(monkeypatch, keywords=None):
     requests = []
     def handler(request):
         requests.append((request.url.path, request.url.params.get('q')))
+        if request.url.path.endswith('/wiki/pages'):
+            return httpx.Response(200, json={'data': {'pages': []}})
         if request.url.path.endswith('/wiki/search'):
             return httpx.Response(200, json={'data': {'pages': [
                 {'slug': 'concept/objects', 'title': '对象定义'},
@@ -106,12 +108,14 @@ def test_workbench_delegates_to_the_shared_service(monkeypatch):
     _, ontology = asyncio.run(w.snapshot_loader('test'))
     ontology['knowledgeBaseIds'] = ['kb-a']
     client, model, _ = setup_retrieval(monkeypatch)
+    model.complete_json.return_value = {'rules': ['对象', '状态']}
     w.model = model
     monkeypatch.setattr(prepared_context, 'knowledge_service', client)
     shared = AsyncMock(wraps=retrieve_knowledge)
     monkeypatch.setattr(prepared_context, 'retrieve_knowledge', shared)
     prepared = asyncio.run(prepared_context.prepare_context(w, run, run.question, ontology, {}))
     shared.assert_awaited_once()
+    assert shared.await_args.kwargs['rules_only'] is True
     assert prepared['packet']['knowledge_keywords'] == ['对象', '状态']
     assert len(run.evidence) == 2 and run.agent_memory['knowledge_discovery']
 
@@ -166,3 +170,37 @@ def test_failed_wiki_page_is_skipped_after_one_retry_and_later_pages_are_kept(mo
     assert result.packet["knowledge"][0]["content"] == "状态编码 01 表示正常"
     assert result.pages[("kb", "broken")] is None
     assert any(step.status == "unavailable" for step in result.steps)
+
+
+def test_separate_dimensions_supplement_only_missing_and_reuse_pages(monkeypatch):
+    client, model, _ = setup_retrieval(monkeypatch)
+    model.complete_json.return_value = {"conditions": [
+        {"topic": "下单渠道", "value": "线上", "alt": "下单"},
+        {"topic": "退款渠道", "value": "线上", "alt": "退款"},
+    ]}
+    rows = {"下单渠道": "001", "退款方式": "002", "其他": "003"}
+    hits = {"下单渠道": ["下单渠道"], "退款渠道": [], "线上": list(rows), "退款": ["退款方式"]}
+    client._wiki_search = AsyncMock(side_effect=lambda kb, q: [
+        {"slug": t, "title": t} for t in hits[q]])
+    client._wiki_page = AsyncMock(side_effect=lambda kb, t: {
+        "title": t, "content": f"# {t}\n| 线上 | {rows[t]} |"})
+    r = asyncio.run(retrieve_knowledge(model, "线上下单和线上退款", ["kb"], client=client))
+    assert [a.args[1] for a in client._wiki_search.await_args_list] == [
+        "下单渠道", "退款渠道", "线上", "退款"]
+    assert [e.title for e in r.evidence] == ["下单渠道", "退款方式"]
+    assert client._wiki_page.await_count == len(r.pages)
+    assert "knowledge_unverified" not in r.packet
+    assert any(s.kind == "supplement" for s in r.steps)
+
+
+def test_unrelated_code_and_generic_search_cannot_supply_missing_condition(monkeypatch):
+    client, model, _ = setup_retrieval(monkeypatch)
+    model.complete_json.return_value = {"conditions": [
+        {"topic": "出库渠道", "value": "007"}, {"topic": "编码"}]}
+    client._wiki_search = AsyncMock(return_value=[{"slug": "x", "title": "码表"}])
+    client._wiki_page = AsyncMock(return_value={"title": "码表", "content":
+        "# 码表\n## 出库渠道\n| 1007 | 自提 |\n## 进货渠道\n| 007 | 代理 |"})
+    r = asyncio.run(client.research("出库渠道007对应什么编码", ["kb"]))
+    assert not r.evidence and "未核实条件" in r.answer
+    assert [a.args[1] for a in client._wiki_search.await_args_list] == ["出库渠道", "007"]
+    assert client._wiki_page.await_count == 1

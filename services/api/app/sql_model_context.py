@@ -76,10 +76,14 @@ class PhysicalReferences:
                 column.set('this', exp.to_identifier(field, quoted=True))
                 continue
             physical = sqlglot.parse_one(table, into=exp.Table, read='postgres')
-            column.replace(exp.Column(this=exp.to_identifier(field, quoted=True),
+            replacement = exp.Column(this=exp.to_identifier(field, quoted=True),
                 **{k: v.copy() for k, v in physical.args.items()
                    if k in {'db', 'catalog'} and v is not None},
-                table=physical.this.copy()))
+                table=physical.this.copy())
+            if column is tree:
+                tree = replacement
+            else:
+                column.replace(replacement)
         for table in list(tree.find_all(exp.Table)):
             if table.name in self.objects:
                 physical = sqlglot.parse_one(self.objects[table.name].get('table') or table.name, into=exp.Table, read='postgres')
@@ -168,13 +172,52 @@ class PhysicalReferences:
         return packet
 
 
+def _project_confirmed_request(result):
+    """Keep the rehearsal for lookup and audit, not as a second user instruction."""
+    if not result.get("confirmed_answers"):
+        return
+    # Review is independent. The old plan still drives the existing review
+    # trigger, but its mismatches can be the intended effect of an answer.
+    if "program_steps" in result:
+        result.pop("logical_plan", None)
+        result.pop("deterministic_alignment_findings", None)
+        return
+    if "original_request" not in result:
+        return
+    draft = result.get("request") or {}
+    result["request"] = result.pop("original_request")
+    result.pop("confirmed_requirement", None)
+    if "current_step" in result or not isinstance(draft, dict):
+        # Repair has the actual program and must not return to the rehearsal.
+        return
+    plan = draft.get("logical_plan") or {}
+    # Positive selection also excludes future draft fields by default. Preserve
+    # the separate grain of each output, without binding it to a provisional
+    # formula, set of columns, population, ordering or limit.
+    metrics = [
+        {k: metric[k] for k in ("label", "calculation_grain", "grain_refs") if metric.get(k)}
+        for metric in plan.get("metrics", []) if metric.get("is_output", True)
+    ]
+    hints = {
+        "metrics": metrics,
+        "subject_refs": plan.get("subject_refs"),
+        "dimension_refs": plan.get("dimension_refs"),
+        "candidate_join_keys": [
+            {"field_refs": condition["field_refs"]}
+            for condition in plan.get("join_filters", []) if len(condition.get("field_refs", [])) > 1
+        ],
+    }
+    result["rehearsal_hints"] = {k: v for k, v in hints.items() if v}
+
+
 def sql_model_payload(payload, *, reference_materials=None):
     """Only SQL generation/review/repair use this projection, never analysis."""
     refs = PhysicalReferences(reference_materials or payload.get('materials', {}))
     result = deepcopy(payload)
+    _project_confirmed_request(result)
     if isinstance(result.get('materials'), dict):
         result['materials'] = refs.materials(result['materials'])
-    for key in ('request', 'confirmed_requirement', 'logical_plan', 'deterministic_alignment_findings'):
+    for key in ('request', 'confirmed_requirement', 'logical_plan', 'deterministic_alignment_findings', 'rehearsal_hints', 'confirmed_numeric_plan'):
         if isinstance(result.get(key), (dict, list)):
             result[key] = refs.structured(result[key])
     from .sql_execution_scope import scoped_payload

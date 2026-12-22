@@ -1,0 +1,102 @@
+# Apply with docker-compose.yml. Never mount the PG16 directory in this service.
+services:
+  postgres:
+    image: ${SEMORA_POSTGRES_IMAGE:-paradedb/paradedb:v0.25.11-pg17}
+    command: [postgres, -c, shared_preload_libraries=pg_search]
+    environment:
+      POSTGRES_USER: semora_admin
+      POSTGRES_PASSWORD: ${SEMORA_PG_ADMIN_PASSWORD:?Missing PostgreSQL administrator password}
+      POSTGRES_DB: postgres
+      KNOWLEDGE_DB_PASSWORD: ${SEMORA_KNOWLEDGE_DB_PASSWORD:?Missing knowledge database password}
+    volumes:
+      - postgres17:/var/lib/postgresql/data
+      - ./deploy/knowledge/init:/docker-entrypoint-initdb.d:ro
+      - ./deploy/postgres/init/01-business.sql:/opt/semora/01-business.sql:ro
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -h 127.0.0.1 -U semora -d semora_business && psql -U semora_admin -d semora_knowledge -Atc \"SELECT count(*) FROM pg_extension WHERE extname IN ('uuid-ossp','vector','pg_trgm','pg_search')\" | grep -qx 4"]
+      interval: 4s
+
+  api:
+    environment:
+      SEMORA_MANAGED_KNOWLEDGE: "true"
+      WEKNORA_BASE_URL: http://semora-knowledge:8080/api/v1
+
+  semora-knowledge-redis:
+    container_name: ${COMPOSE_PROJECT_NAME}-knowledge-redis
+    image: ${SEMORA_KNOWLEDGE_REDIS_IMAGE:-redis:7.0-alpine}
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${SEMORA_KNOWLEDGE_REDIS_PASSWORD:?Missing Redis password}
+    command: [sh, -ec, 'exec redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD"']
+    volumes:
+      - knowledge-redis:/data
+    healthcheck:
+      test: [CMD-SHELL, 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -qx PONG']
+      interval: 5s
+      retries: 30
+
+  semora-knowledge-docreader:
+    container_name: ${COMPOSE_PROJECT_NAME}-knowledge-docreader
+    image: ${SEMORA_KNOWLEDGE_DOCREADER_IMAGE:-wechatopenai/weknora-docreader:v0.9.1}
+    restart: unless-stopped
+    environment:
+      DOCREADER_IMAGE_OUTPUT_DIR: /tmp/docreader
+      TZ: Asia/Shanghai
+    volumes:
+      - knowledge-docreader:/tmp/docreader
+    healthcheck:
+      test: [CMD, grpc_health_probe, -addr=localhost:50051]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+
+  semora-knowledge:
+    container_name: ${COMPOSE_PROJECT_NAME}-knowledge
+    image: semora-knowledge:v0.9.1-pg17
+    build:
+      context: ./deploy/knowledge
+      args:
+        KNOWLEDGE_BASE: ${SEMORA_KNOWLEDGE_BASE:-wechatopenai/weknora-app:v0.9.1}
+    restart: unless-stopped
+    environment:
+      DB_DRIVER: postgres
+      DB_HOST: postgres
+      DB_PORT: '5432'
+      DB_USER: semora_knowledge
+      DB_NAME: semora_knowledge
+      DB_PASSWORD: ${SEMORA_KNOWLEDGE_DB_PASSWORD:?Missing knowledge database password}
+      REDIS_ADDR: semora-knowledge-redis:6379
+      REDIS_PASSWORD: ${SEMORA_KNOWLEDGE_REDIS_PASSWORD:?Missing Redis password}
+      JWT_SECRET: ${SEMORA_KNOWLEDGE_JWT_SECRET:?Missing JWT secret}
+      SYSTEM_AES_KEY: ${SEMORA_KNOWLEDGE_AES_KEY:?Missing encryption key}
+      DOCREADER_ADDR: semora-knowledge-docreader:50051
+      DOCREADER_TRANSPORT: grpc
+      RETRIEVE_DRIVER: postgres
+      STORAGE_TYPE: local
+      LOCAL_STORAGE_BASE_DIR: /data/files
+      AUTO_MIGRATE: 'true'
+      GIN_MODE: release
+      LOG_LEVEL: info
+      OLLAMA_OPTIONAL: 'true'
+      WEKNORA_SANDBOX_DOCKER_ENABLED: 'false'
+      DISABLE_REGISTRATION: 'true'
+      WEKNORA_BOOTSTRAP_SYSTEM_ADMIN_EMAIL: ${SEMORA_KNOWLEDGE_SETUP_EMAIL:-}
+      SSRF_WHITELIST_EXTRA: ${SEMORA_KNOWLEDGE_MODEL_HOST_ALLOWLIST:-}
+    volumes:
+      - knowledge-files:/data/files
+      - knowledge-docreader:/tmp/docreader:ro
+    depends_on:
+      postgres: {condition: service_healthy}
+      semora-knowledge-redis: {condition: service_healthy}
+      semora-knowledge-docreader: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, curl, -fsS, 'http://localhost:8080/health']
+      interval: 5s
+      timeout: 5s
+      retries: 40
+
+volumes:
+  postgres17:
+  knowledge-redis:
+  knowledge-files:
+  knowledge-docreader:

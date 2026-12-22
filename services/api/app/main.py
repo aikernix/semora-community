@@ -45,7 +45,8 @@ from .settings import settings_service
 from .relationship_capacity import model_capacity
 from .model_settings import model_settings, ModelConfigInput
 from .candidate_extraction import CandidateExtractionError, candidate_extractor
-from .database_routes import router as database_router, modeling_service
+from .database_routes import router as database_router, modeling_service, deleting_source, source_request
+from . import dictionary_routes, knowledge_center
 
 
 @asynccontextmanager
@@ -80,6 +81,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.include_router(database_router)
+app.include_router(knowledge_center.router)
 workflow = Workflow(store)
 
 
@@ -98,11 +100,6 @@ class SessionCreate(BaseModel):
     title: str = "新查询"
     domain: str = Field(pattern=r"^[a-z][a-z0-9_]{1,99}$")
     requirement_form: dict[str, str] = Field(default_factory=dict)
-
-
-class KnowledgeBaseCreate(BaseModel):
-    name: str = Field(min_length=1, max_length=200)
-    description: str = Field(default="", max_length=2000)
 
 
 class KnowledgeResearchInput(BaseModel):
@@ -437,22 +434,48 @@ def get_run(run_id: str, request: Request) -> QueryRun:
     return require_run_access(run_id, request)
 
 
+async def _alignment_state(run_id: str, body: AlignmentInput, request: Request):
+    from .query_relation_readiness import check_configuration
+    from .ontology import OntologyCoreError
+
+    run = require_run_access(run_id, request)
+    if body.draft_version is not None and run.requirement_draft and body.draft_version!=run.requirement_draft.version:
+        raise HTTPException(409,'澄清卡片已更新，请刷新后回答最新的问题')
+    current = authorization_context(request)
+    if run.status != RunStatus.CLARIFYING or run.requirement_draft is None:
+        raise HTTPException(409, "该查询已更新，请刷新后重试")
+    try:
+        ready = await check_configuration(workflow, run, body.answers, current)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except (OntologyCoreError, ValueError) as exc:
+        raise HTTPException(409, "暂时无法核实当前业务域的关联配置，请稍后重新检查") from exc
+    return run, current, ready
+
+
+@app.post("/api/v1/runs/{run_id}/configuration-check")
+async def check_run_configuration(run_id: str, body: AlignmentInput, request: Request):
+    _, _, ready = await _alignment_state(run_id, body, request)
+    return {"ready": ready}
+
+
 @app.post("/api/v1/runs/{run_id}/alignment", response_model=QueryRun, status_code=202)
 async def confirm_run_alignment(
     run_id: str,
     body: AlignmentInput,
     request: Request,
 ) -> QueryRun:
-    run = require_run_access(run_id, request)
+    run, current, ready = await _alignment_state(run_id, body, request)
+    if not ready:
+        raise HTTPException(409, "所需关联尚未生效，请补齐后重新检查")
     principal = request_principal(request)
-    if body.draft_version is not None and run.requirement_draft and body.draft_version!=run.requirement_draft.version:
-        raise HTTPException(409,'澄清卡片已更新，请刷新后回答最新的问题')
     actor = principal.username if principal is not None else "演示业务用户"
     try:
-        return workflow.start_alignment(run, actor, body.answers)
+        return workflow.start_alignment(run, actor, body.answers, current)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
-
 
 @app.get('/api/v1/model/status')
 def model_status():
@@ -477,9 +500,9 @@ def save_model_config(body: ModelConfigInput, request: Request):
 
 @app.post('/api/v1/settings/model/test')
 async def test_model_config(body: ModelConfigInput, request: Request):
-    principal=getattr(request.state,'principal',None)
+    principal = request_principal(request)
     if principal is not None and 'admin' not in principal.roles:
-        raise HTTPException(403,'only admin can test model settings')
+        raise HTTPException(403, 'only admin can test model settings')
     stage = '模型配置检查'
     try:
         candidate=model_settings.candidate(body)
@@ -497,16 +520,26 @@ async def test_model_config(body: ModelConfigInput, request: Request):
             result=await candidate.complete_json(PROBE_JSON,'连接测试。')
             if result.get('ok') is not True:
                 raise ValueError('模型未返回要求的 JSON；请检查是否支持 JSON 输出')
+            messages = [{'role':'user','content':PROBE_TOOL+' 工具返回后，请只回复工具结果中的 code。'}]
+            tools = [{'type':'function','function':{'name':'semora_probe','description':'验证模型的原生工具调用能力','parameters':{'type':'object','properties':{'ok':{'type':'boolean'}},'required':['ok']}}}]
             stage = '强制工具调用'
             probe = await candidate.complete_messages(
-                [{'role':'user','content':PROBE_TOOL}],
-                [{'type':'function','function':{'name':'semora_probe','description':'验证模型的原生工具调用能力','parameters':{'type':'object','properties':{'ok':{'type':'boolean'}},'required':['ok']}}}],
+                messages,tools,
                 tool_choice={'type':'function','function':{'name':'semora_probe'}},
             )
             calls = probe.get('tool_calls') or []
-            if not any(c.get('function',{}).get('name') == 'semora_probe' and json.loads(c['function'].get('arguments','{}')).get('ok') is True for c in calls):
+            if len(calls)!=1 or not calls[0].get('id') or calls[0].get('function',{}).get('name')!='semora_probe' or (
+                    json.loads(calls[0]['function'].get('arguments','{}')).get('ok') is not True):
                 raise ValueError('模型未返回有效工具调用；多轮 Agent 需要支持 tool calling 的模型')
-            return {'ok':True,'model':candidate.model,'tool_calling':True}
+            code = 'semora_tool_ok'
+            stage = '工具结果回传'
+            followup = await candidate.complete_messages([*messages,
+                {'role':'assistant','content':None,'tool_calls':calls},
+                {'role':'tool','tool_call_id':calls[0]['id'],'content':json.dumps({'code':code})}],
+                tools,tool_choice='none')
+            if code not in str(followup.get('content') or ''):
+                raise ValueError('模型未能读取工具结果并继续回答，请检查模型的多轮工具调用支持')
+            return {'ok':True,'model':candidate.model,'tool_calling':True,'tool_followup':True}
     except Exception as exc:
         from semora_agent.model import ModelError
         if isinstance(exc,(ValueError,ModelError)):
@@ -558,9 +591,11 @@ async def knowledge_bases() -> list[dict]:
 
 
 @app.post("/api/v1/knowledge-bases", status_code=201)
-async def create_knowledge_base(body: KnowledgeBaseCreate) -> dict:
+async def create_knowledge_base(body: knowledge_center.BaseInfo) -> dict:
     try:
-        return await knowledge_service.create_knowledge_base(body.name, body.description)
+        result = await knowledge_service.create_knowledge_base(
+            body.name.strip(), body.description, await knowledge_center.system_model() if knowledge_center.managed_engine() else None)
+        return result
     except KnowledgeCoreError as exc:
         raise_knowledge_error(exc)
 
@@ -582,13 +617,17 @@ async def upload_knowledge_file(
     kb_id: str,
     file: UploadFile = File(...),
 ) -> dict:
+    if not file.filename or not file.filename.rpartition(".")[0]:
+        raise HTTPException(400, "请提供带扩展名的文档")
+    extension = file.filename.rsplit(".", 1)[-1].lower()
+    if extension not in knowledge_center.DOCUMENT_FORMATS or extension not in await knowledge_center.document_formats():
+        raise HTTPException(415, "当前知识库解析引擎不支持该文档格式")
     max_bytes = int(os.getenv("KNOWLEDGE_UPLOAD_MAX_BYTES", str(25 * 1024 * 1024)))
     content = await file.read(max_bytes + 1)
     if len(content) > max_bytes:
         raise HTTPException(413, f"文档超过 {max_bytes // 1024 // 1024} MB 限制")
-    if not file.filename:
-        raise HTTPException(400, "缺少文件名")
     try:
+        await knowledge_center.prepare_upload(kb_id)
         document = await knowledge_service.upload_document(
             kb_id,
             file.filename,
@@ -702,6 +741,21 @@ class DomainCreate(BaseModel):
 async def create_ontology_domain(body: DomainCreate):
     try:
         return await ontology_service.create_domain(body.domain, body.name)
+    except OntologyCoreError as exc:
+        raise_ontology_error(exc)
+
+
+
+class DomainRename(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    name: str = Field(min_length=1, max_length=200, pattern=r"^[^\x00]+$")
+
+
+
+@app.patch("/api/v1/ontology/domains/{domain}")
+async def rename_ontology_domain(body: DomainRename, domain: str = Path(pattern=r"^[a-z][a-z0-9_]{1,99}$")):
+    try:
+        return await ontology_service.rename_domain(domain, body.name)
     except OntologyCoreError as exc:
         raise_ontology_error(exc)
 
@@ -913,7 +967,8 @@ async def create_datasource(body: DataSourceCreate) -> dict:
 @app.delete("/api/v1/datasources/{datasource_id}")
 async def delete_datasource(datasource_id: str = Path(pattern=r"^[a-zA-Z0-9_-]{1,64}$")) -> dict[str, bool]:
     try:
-        result = await ontology_service.delete_datasource(datasource_id)
+        with deleting_source(datasource_id):
+            result = await ontology_service.delete_datasource(datasource_id)
     except OntologyCoreError as exc:
         if exc.status_code == 404:
             datasource_service.repository.evict(datasource_id)
@@ -972,7 +1027,8 @@ async def test_datasource_configuration(body: DataSourceCreate, datasource_id: s
 @app.post("/api/v1/datasources/{datasource_id}/test")
 async def test_datasource(datasource_id: str) -> dict:
     try:
-        result = await datasource_service.test(datasource_id)
+        with source_request(datasource_id):
+            result = await datasource_service.test(datasource_id)
         if result.get("read_only"):
             from .capability_service import schedule_validation
             from .database_routes import executor_request
@@ -987,7 +1043,8 @@ async def test_datasource(datasource_id: str) -> dict:
 @app.post("/api/v1/datasources/{datasource_id}/scan")
 async def scan_datasource(datasource_id: str, tables: list[str] | None = Query(default=None, min_length=1, max_length=1000)) -> dict:
     try:
-        return await datasource_service.scan(datasource_id, tables=tables) if tables is not None else await datasource_service.scan(datasource_id)
+        with source_request(datasource_id):
+            return await datasource_service.scan(datasource_id, tables=tables) if tables is not None else await datasource_service.scan(datasource_id)
     except KeyError as exc:
         raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:

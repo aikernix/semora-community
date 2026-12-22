@@ -74,6 +74,7 @@ test('generated relation IDs stay hidden and physical editor conditions save to 
   let saved:any
   await page.route('**/api/v1/**',route=>{
     const path=new URL(route.request().url()).pathname
+    if(path==='/api/v1/knowledge-bases')return route.fulfill({json:[]})
     if(path==='/api/v1/ontology/configurations')return route.fulfill({json:[{domain:'names',name:'名称展示'}]})
     if(path==='/api/v1/ontology/configurations/names')return route.fulfill({json:model})
     if(path==='/api/v1/ontology/configurations/names/relationships')return route.fulfill({json:{items:[{id:'1234internal',status:'accepted',relation}]}})
@@ -84,6 +85,8 @@ test('generated relation IDs stay hidden and physical editor conditions save to 
     return route.fulfill({json:{}})
   })
   await page.goto('/ontology')
+  await page.locator('.domain-row').filter({hasText:'名称展示'}).click()
+  await page.getByRole('button',{name:'跨源关联',exact:true}).click()
   await page.getByRole('button',{name:'查看关联关系',exact:true}).click()
   await expect(page.locator('.relation-condition')).toContainText('public.entries.owner_ref = public.owners.id')
   await expect(page.locator('.relation-card')).not.toContainText('1234internal')

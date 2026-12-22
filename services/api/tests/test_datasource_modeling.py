@@ -377,9 +377,9 @@ def test_executor_profiles_directional_membership_without_returning_values(monke
 
 
 def test_model_candidate_conversion_discards_only_invalid_proposals():
-    source=table('demo_app.user_services','user_services',[
+    source=table('talkplatform_ai_agent.ai_cc_user_service','ai_cc_user_service',[
         ('biz_id','varchar(64)','业务id'),('biz_type','varchar(64)','业务类型'),('id','bigint','主键')],primary=['id'])
-    target=table('demo_app.agent_feedback','agent_feedback',[
+    target=table('talkplatform_ai_agent.ai_service_feedback_appkey_relation','ai_service_feedback_appkey_relation',[
         ('agent_id','varchar(64)','智能体ID'),('agent_name','varchar(64)','智能体名称')],primary=['agent_id'])
     def card(value):
         return {**value,'datasource_id':'ds','physical_table':value['id']}

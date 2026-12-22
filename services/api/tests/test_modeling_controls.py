@@ -23,7 +23,10 @@ def setup_service():
 
 def test_onboarding_status_hides_raw_exception(monkeypatch, caplog):
     from fastapi import FastAPI
+    from semora_agent.model_diagnostics import logger
 
+    # The dedicated diagnostic logger does not propagate to pytest's root handler.
+    monkeypatch.setattr(logger, "handlers", [*logger.handlers, caplog.handler])
     service, repo, _ = setup_service()
     message = 'fixture internal path /internal/fixture-checkpoint'
 

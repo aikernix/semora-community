@@ -12,8 +12,8 @@ const router = useRouter()
 const collapsed = ref(false)
 const items = computed(() => [
   { path: '/workbench', label: '查询工作台', icon: BrowseIcon, visible: hasRole('business_user', 'analyst', 'admin') },
-  { path: '/knowledge', label: '知识库', icon: BookIcon, visible: hasRole('business_user', 'analyst', 'data_steward', 'admin') },
-  { path: '/ontology', label: '本体工作室', icon: RelationIcon, visible: hasRole('analyst', 'data_steward', 'admin') },
+  { path: '/knowledge', label: '知识中心', icon: BookIcon, visible: hasRole('business_user', 'analyst', 'data_steward', 'admin') },
+  { path: '/ontology', label: '业务域', icon: RelationIcon, visible: hasRole('analyst', 'data_steward', 'admin') },
   { path: '/datasources', label: '数据源', icon: DataBaseIcon, visible: hasRole('analyst', 'data_steward', 'admin') },
   { path: '/settings', label: '模型与设置', icon: SettingIcon, visible: hasRole('admin') },
 ].filter(item => item.visible))

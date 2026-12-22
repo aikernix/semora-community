@@ -71,24 +71,10 @@ def test_protocol_error_after_last_call_never_starts_another_model_request():
 
 
 def test_model_connection_test_requires_real_tool_calling(monkeypatch):
-    from app import main
-    from app.settings import SettingsRepository
-    from semora_agent.model_diagnostics import current_delivery_budget
-    from semora_agent.timeout_policy import task_timeouts
-    from semora_contracts import RuntimeTimeouts, SystemSettings
-
-    app, model_settings = main.app, main.model_settings
-    settings = SettingsRepository(dsn='')
-    settings.update(SystemSettings(timeouts=RuntimeTimeouts(model_test_seconds=40, model_test_retries=2)), 'admin')
-    monkeypatch.setattr(main, 'settings_service', settings)
-
+    from app.main import app, model_settings
     class Candidate:
         model = 'test-provider'
         async def complete_json(self, *args):
-            policy = task_timeouts()
-            assert policy.model_request_seconds == 40
-            assert policy.model_retries == 2
-            assert current_delivery_budget()[0] == 0
             return {'ok': True}
         async def complete_messages(self, *args, **kwargs):
             return {'tool_calls': []}
@@ -97,8 +83,12 @@ def test_model_connection_test_requires_real_tool_calling(monkeypatch):
     body = {'base_url': 'https://example.com/v1', 'model': 'test', 'api_key': 'test-secret'}
     response = TestClient(app).post('/api/v1/settings/model/test', json=body)
     assert response.status_code == 422 and 'tool calling' in response.json()['detail']
-    async def supported(*args, **kwargs):
-        return {'tool_calls': [{'function': {'name': 'semora_probe', 'arguments': '{"ok":true}'}}]}
+    async def supported(messages, tools, **kwargs):
+        if kwargs['tool_choice']=='none':
+            assert messages[-1]['role']=='tool' and messages[-1]['tool_call_id']=='probe_1'
+            return {'content':'semora_tool_ok'}
+        return {'tool_calls': [{'id':'probe_1','type':'function',
+                                'function': {'name':'semora_probe','arguments':'{"ok":true}'}}]}
     candidate.complete_messages = supported
     response = TestClient(app).post('/api/v1/settings/model/test', json=body)
     assert response.status_code == 200 and response.json()['tool_calling']

@@ -3,6 +3,26 @@
 from semora_contracts import QueryDelivery, RunStatus
 
 
+def failure_message(run, exc):
+    """Keep implementation details in server logs, correlated by run id."""
+    import logging
+    from semora_agent.model import ModelError, ModelServiceError, ModelTimeoutError
+    from .executor_errors import ExecutorOperationError
+
+    logging.getLogger(__name__).error("Query failed run=%s stage=%s", run.id, run.status, exc_info=exc)
+    if isinstance(exc, ExecutorOperationError):
+        return str(exc)
+    if isinstance(exc, ModelError) and getattr(exc, "public_message", None):
+        return exc.public_message
+    if isinstance(exc, (TimeoutError, ModelTimeoutError)):
+        return "当前请求超时，请稍后重试或检查等待时限。"
+    if isinstance(exc, ModelServiceError):
+        return str(exc)
+    if isinstance(exc, ModelError):
+        return "模型未能返回有效结果，请稍后重试。"
+    return f"当前步骤暂未完成，请稍后重试。如持续失败，请提供任务编号 {run.id}。"
+
+
 def next_action(run):
     error = (run.error or "").lower()
     failure = (run.agent_memory.get("execution_failure") or [{}])[-1]

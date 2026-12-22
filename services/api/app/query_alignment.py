@@ -5,9 +5,11 @@ SQL AST.  They deliberately do not attempt to interpret free-form business text.
 """
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from typing import Any
 
 import sqlglot
+from semora_contracts import LogicalQueryPlan, QueryUnderstanding
 from .sql_dialect import parse_query
 from sqlglot import exp
 
@@ -32,6 +34,112 @@ def _catalog(materials: dict[str, Any]):
     return objects, fields, relations
 
 
+def normalize_plan_refs(plan: LogicalQueryPlan | None, materials: dict[str, Any]) -> None:
+    """Canonicalize only unambiguous references in the loaded catalog, never literals."""
+    if plan is None:
+        return
+    objects, fields, _ = _catalog(materials)
+    owners = defaultdict(set)
+    columns = defaultdict(set)
+    for owner, obj in objects.items():
+        table = obj.get("table") or owner
+        for alias in (owner, table, table.rsplit(".", 1)[-1]):
+            owners[alias.casefold()].add(owner)
+        for prop in obj.get("properties", []):
+            name = prop.get("name")
+            if not name:
+                continue
+            for alias in (name, prop.get("column") or name):
+                columns[owner, alias.casefold()].add(f"{owner}.{name}")
+
+    def unique(candidates, original):
+        return next(iter(candidates)) if len(candidates) == 1 else original
+
+    def object_name(ref):
+        return ref if ref in objects else unique(owners.get(ref.casefold(), ()), ref)
+
+    def field(ref):
+        ref = ref.strip()
+        if ref in fields:
+            return ref
+        owner, dot, column = ref.rpartition(".")
+        if not dot:
+            return ref
+        key = object_name(owner.strip()), column.strip().casefold()
+        return unique(columns.get(key, ()), ref)
+
+    def subject(ref):
+        name = object_name(ref.strip())
+        if name in objects:
+            return name
+        resolved = field(ref)
+        return resolved.rsplit(".", 1)[0] if resolved in fields else ref
+
+    metric_ids = {metric.id for metric in plan.metrics}
+    plan.subject_refs = list(dict.fromkeys(subject(ref) for ref in plan.subject_refs))
+    plan.output_refs = [ref if ref in metric_ids else field(ref) for ref in plan.output_refs]
+    plan.grain_refs = [field(ref) for ref in plan.grain_refs]
+    plan.dimension_refs = [field(ref) for ref in plan.dimension_refs]
+    for item in [*plan.metrics, *plan.filters, *plan.join_filters]:
+        item.field_refs = [field(ref) for ref in item.field_refs]
+    for metric in plan.metrics:
+        metric.grain_refs = [field(ref) for ref in metric.grain_refs]
+    for item in plan.sort:
+        if item.target_ref not in metric_ids:
+            item.target_ref = field(item.target_ref)
+
+
+def align_metric_outputs(report: QueryUnderstanding) -> None:
+    """Project metric visibility once, when building the draft, never on history reads."""
+    plan = report.logical_plan
+    if not plan or not plan.metrics:
+        return
+
+    # Resolve conflicting display flags only for a unique, explicitly requested metric.
+    requested = {name.strip() for name in report.requirements.metrics if name.strip()}
+    labels = Counter(metric.label.strip() for metric in plan.metrics)
+    for metric in plan.metrics:
+        label = metric.label.strip()
+        if label in requested and labels[label] == 1:
+            metric.is_output = True
+
+    def project(existing, attr):
+        # Preserve the order of requested columns and any unrelated descriptive fields.
+        shown = [getattr(m, attr) for m in plan.metrics if m.is_output]
+        hidden = {getattr(m, attr) for m in plan.metrics if not m.is_output} - set(shown)
+        return list(dict.fromkeys(item for item in [*existing, *shown] if item not in hidden))
+
+    plan.output_refs = project(plan.output_refs, "id")
+    report.requirements.output_fields = project(report.requirements.output_fields, "label")
+
+
+def predicate_errors(plan: LogicalQueryPlan, materials: dict[str, Any]) -> list[str]:
+    """Field verification consumes predicates, not the optional projection or subjects."""
+    predicates = LogicalQueryPlan(filters=plan.filters, join_filters=plan.join_filters)
+    return validate_logical_refs(predicates, materials)
+
+
+def recover_plan(plan: LogicalQueryPlan, materials: dict[str, Any]) -> LogicalQueryPlan | None:
+    """Discard invalid hints, keeping verified predicates and intact calculations together."""
+    if predicate_errors(plan, materials):
+        return None
+    objects, fields, relations = _catalog(materials)
+    metrics = [
+        m.model_copy(update={"grain_refs": [ref for ref in m.grain_refs if ref in fields]})
+        for m in plan.metrics if all(ref in fields for ref in m.field_refs)
+    ]
+    outputs = fields.keys() | {m.id for m in metrics}
+    return plan.model_copy(update={
+        "subject_refs": [ref for ref in plan.subject_refs if ref in objects],
+        "output_refs": [ref for ref in plan.output_refs if ref in outputs],
+        "dimension_refs": [ref for ref in plan.dimension_refs if ref in fields],
+        "grain_refs": [ref for ref in plan.grain_refs if ref in fields],
+        "metrics": metrics,
+        "sort": [item for item in plan.sort if item.target_ref in outputs],
+        "relation_refs": [ref for ref in plan.relation_refs if ref in relations],
+    })
+
+
 def validate_logical_refs(plan, materials: dict[str, Any]) -> list[str]:
     """Return precise invalid-reference diagnostics without guessing replacements."""
     if plan is None:
@@ -44,9 +152,11 @@ def validate_logical_refs(plan, materials: dict[str, Any]) -> list[str]:
     metric_ids={metric.id for metric in plan.metrics}
     # Output may refer to an explicitly declared calculation. Its source
     # fields are still checked below; this is not an arbitrary unknown alias.
-    field_refs = [*[ref for ref in plan.output_refs if ref not in metric_ids], *plan.dimension_refs]
+    field_refs = [*[ref for ref in plan.output_refs if ref not in metric_ids],
+                  *plan.dimension_refs, *plan.grain_refs]
     for metric in plan.metrics:
         field_refs.extend(metric.field_refs)
+        field_refs.extend(metric.grain_refs)
     for item in [*plan.filters,*plan.join_filters]:
         field_refs.extend(item.field_refs)
         if item.relation_ref and item.relation_ref not in relations:

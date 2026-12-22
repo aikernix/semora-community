@@ -24,13 +24,21 @@ def test_filter_keeps_composite_identity_documented_references_and_discriminator
         {"name": "payload", "type": "blob"},
         {"name": "amount", "type": "decimal(20,3)"},
         {"name": "created_at", "type": "varchar(30)"},
+        {"name": "report_day", "type": "varchar(10)", "description": "报表日期"},
+        {"name": "as_of", "type": "date"},
+        {"name": "closed_at", "type": "timestamp"},
         {"name": "precise_number", "type": "numeric(18,0)"},
     ])
     a["primary_keys"] = [{"columns": ["entity_ref", "period"]}]
     b = table("objects", [{"name": "opaque", "type": "decimal(20,3)"}])
     protected = protected_fields([a, b])
-    selected = relationship_columns(a, protected[a["id"]], {"field_roles": {"category": "discriminator"}})
-    assert {c["name"] for c in selected} == {"entity_ref", "period", "category", "precise_number"}
+    selected = relationship_columns(a, protected[a["id"]], {
+        "field_roles": {"category": "discriminator", "as_of": "time"},
+    })
+    assert {c["name"] for c in selected} == {
+        "entity_ref", "period", "category", "precise_number",
+        "created_at", "report_day", "as_of", "closed_at",
+    }
     assert protected[b["id"]] == {"opaque"}
 
 

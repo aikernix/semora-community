@@ -1,31 +1,116 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { DataBaseIcon, LinkIcon, RefreshIcon, SearchIcon } from 'tdesign-icons-vue-next'
+import SourceDictionary from "../components/SourceDictionary.vue"
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { AddIcon, ArrowLeftIcon, ChevronRightIcon, DataBaseIcon, DeleteIcon, EditIcon, EllipsisIcon, LinkIcon, RefreshIcon, RelationIcon, SearchIcon } from 'tdesign-icons-vue-next'
+import ResourceSwitcher from '../components/ResourceSwitcher.vue'
+import SourceTableList from '../components/SourceTableList.vue'
+import { directoryTime } from '../directoryTime'
 import { api } from '../api'
 import RelationshipProgressDrawer from '../components/RelationshipProgressDrawer.vue'
+import { phaseLabel, stageProgress } from '../relationshipProgress'
 import DeleteResourceDialog from '../components/DeleteResourceDialog.vue'
+import DriverManager from '../components/DriverManager.vue'
 import { hasRole } from '../auth'
 import DatabaseIcon from '../components/DatabaseIcon.vue'
 import RelationshipCard from '../components/RelationshipCard.vue'
 import DataSourceCreateDialog from '../components/DataSourceCreateDialog.vue'
 
 interface DataSource { id:string; name:string; type:string; status:string; access:string; objects:number; connection?:Record<string,any>; onboarding?:Record<string,any>; relationshipJob?:Record<string,any>; last_scan_at?:string }
-const emptyForm=()=>({name:'',type:'postgresql',host:'',port:5432,database:'',username:'',password:'',schema_name:'',catalog:'',compatibility_mode:'',service_kind:'service',jdbc_url:'',driver_id:'',product_override:''})
+const emptyForm=()=>({type:'postgresql',host:'',port:5432,database:'',username:'',password:'',schema_name:'',catalog:'',compatibility_mode:'',service_kind:'service',jdbc_url:'',driver_id:'',product_override:''})
 const sources=ref<DataSource[]>([]),products=ref<any[]>([]),drivers=ref<any[]>([])
-const selectedId=ref(''),sourceSearch=ref(''),creating=ref(false),createVisible=ref(false)
+const selectedId=ref(''),createVisible=ref(false)
+const activeTab = ref<'tables' | 'relations' | 'dictionary'>('tables')
+const tableList = ref<InstanceType<typeof SourceTableList>>()
+const directorySearch = ref('')
+const directoryGrid = ref<HTMLElement>()
+let directoryScroll = 0
+const initializing = ref(true)
 const form=ref(emptyForm()),connectionLoading=ref(false)
+const connectionExpanded = ref(false)
 const connectionState=ref<'idle'|'testing'|'success'|'error'>('idle'),connectionMessage=ref(''),detectedVersion=ref(''),detectedProduct=ref(''),pageError=ref('')
-const canManage=computed(()=>hasRole('data_steward','admin'));let poller:ReturnType<typeof setTimeout>|undefined;let polling=false,disposed=false
-const deletingSource = ref<DataSource | null>(null)
+const canCreate = hasRole('data_steward','admin')
+const canDelete = hasRole('admin')
+const canManage = computed(() => hasRole('data_steward','admin'))
+let poller:ReturnType<typeof setTimeout>|undefined;let polling=false,disposed=false
+const progressTarget = ref<{ title:string; mode:'online'; load:()=>Promise<any> }>()
+function openProgress(item = selected.value) {
+  const job = item && relationshipJob(item)
+  if (item && job) progressTarget.value = {title:item.name,mode:'online',
+    load:async () => (await api.get(`/datasources/${item.id}/onboarding/${job.id}/progress`)).data}
+}
+function isIncomplete(job?:Record<string,any>|null) {
+  return !!(job?.details?.technical_incomplete || job?.details?.research_pending)
+}
+const analysisIncomplete = computed(() => isIncomplete(activeOnboarding.value))
+const relationOperationsBusy = computed(() => !!modelingAction.value || modelingBusy.value)
+const actionSourceId = ref('')
+// 菜单由弹层挂在页面末尾，展开后让 Tab 从卡片直接进入菜单。
+function focusActions(event: KeyboardEvent, id: string) {
+  if (actionSourceId.value !== id) return
+  const first = document.getElementById('source-actions-' + id)?.querySelector('button')
+  if (first) {
+    event.preventDefault()
+    first.focus({preventScroll: true})
+  }
+}
+function closeActions() {
+  directoryGrid.value?.querySelector<HTMLButtonElement>('.card-more[aria-expanded=true]')?.focus()
+  actionSourceId.value = ''
+}
+function toggleActions(id: string, visible: boolean) {
+  if (visible) actionSourceId.value = id
+  else if (actionSourceId.value === id) actionSourceId.value = ''
+}
+
+type SourceIdentity = Pick<DataSource, 'id' | 'name'>
+const renamingSource = ref<SourceIdentity | null>(null)
+const renameInput = ref<{focus: () => void}>()
+const renameValue = ref('')
+const renameError = ref('')
+const renameBusy = ref(false)
+const canSaveName = computed(() => canManage.value && !renameBusy.value && !!renameValue.value.trim()
+  && renameValue.value.trim() !== renamingSource.value?.name)
+
+function openRenameSource({id, name}: SourceIdentity) {
+  actionSourceId.value = ''
+  renamingSource.value = {id, name}
+  renameValue.value = name
+  renameError.value = ''
+}
+async function renameSource() {
+  const target = renamingSource.value
+  if (!target || !canSaveName.value) return
+  renameBusy.value = true
+  renameError.value = ''
+  try {
+    const { data } = await api.patch<DataSource>(`/datasources/${encodeURIComponent(target.id)}`, {
+      name: renameValue.value.trim(),
+    })
+    const current = sources.value.find(source => source.id === target.id)
+    if (current) {
+      current.name = data.name
+      if (!filteredSources.value.some(row => row.key === target.id)) directorySearch.value = ''
+    }
+    renamingSource.value = null
+  } catch (cause: any) {
+    const detail = cause.response?.data?.detail
+    renameError.value = typeof detail === 'string' ? detail : '修改数据源名称失败，请重试'
+  } finally {
+    renameBusy.value = false
+  }
+}
+
+const deletingSource = ref<SourceIdentity | null>(null)
 const deletionBusy = ref(false)
 const deletionError = ref('')
-function openDeleteSource(item: DataSource) {
+function openDeleteSource(item: SourceIdentity) {
+  actionSourceId.value = ''
   deletionError.value = ''
-  deletingSource.value = item
+  deletingSource.value = {id:item.id, name:item.name}
 }
 async function deleteSource() {
   const item = deletingSource.value
-  if (!item || deletionBusy.value || !hasRole('admin')) return
+  if (!item || deletionBusy.value || !canDelete) return
   deletionBusy.value = true
   deletionError.value = ''
   try {
@@ -37,38 +122,86 @@ async function deleteSource() {
   deletingSource.value = null
   sources.value = sources.value.filter(source => source.id !== item.id)
   if (selectedId.value === item.id) {
-    selectedId.value = ''
-    showTables.value = false
-    showRelations.value = false
-    if (sources.value.length) await selectSource(sources.value[0])
+    backToDirectory()
   }
 }
 const selected=computed(()=>sources.value.find(item=>item.id===selectedId.value)||null)
-const filteredSources=computed(()=>{const q=sourceSearch.value.trim().toLowerCase();return q?sources.value.filter(item=>`${item.name} ${item.type}`.toLowerCase().includes(q)):sources.value})
 function isTableScan(job?: Record<string, any> | null) {
   return job?.details?.metadata_only === true || job?.phase === 'metadata_complete'
 }
 const latestJob = computed(() => selected.value?.onboarding || null)
-const activeOnboarding = computed(() => isTableScan(latestJob.value) ? selected.value?.relationshipJob || null : latestJob.value)
+function relationshipJob(item:DataSource) {
+  return isTableScan(item.onboarding) ? item.relationshipJob : item.onboarding
+}
+const activeOnboarding = computed(() => selected.value ? relationshipJob(selected.value) : null)
 const scanJob = computed(() => isTableScan(latestJob.value) ? latestJob.value : null)
-const onlineAnalysisIncomplete = computed(() => Boolean(activeOnboarding.value?.details?.technical_incomplete || activeOnboarding.value?.details?.research_pending))
+const submittingScanId = ref('')
+const scanPending = computed(() =>
+  (!!submittingScanId.value && submittingScanId.value === selectedId.value) || isModelingActive(scanJob.value))
 const analysisRunning = computed(() => isModelingActive(activeOnboarding.value))
 const scanOutcome = computed(() => {
   const job = scanJob.value
   if (!job || isModelingActive(job)) return null
   if (job.status === 'completed') return { success: true, message: '扫描表信息成功' }
-  const detail = job.status === 'cancelled' ? '扫描已取消' : job.error
-  return { success: false, message: detail ? `扫描表信息失败：${detail}` : '扫描表信息失败' }
+  if (job.status === 'cancelled') return { success: false, message: '扫描已取消' }
+  return { success: false, message: job.error ? `扫描表信息失败：${job.error}` : '扫描表信息失败' }
 })
 const terminalStatuses=new Set(['completed','completed_with_pending','failed','cancelled'])
 function isModelingActive(job?:Record<string,any>|null){return !!job&&!terminalStatuses.has(job.status)}
 const modelingBusy=computed(()=>isModelingActive(latestJob.value))
 const modelingAction=ref('')
 const canCancelModeling=computed(()=>analysisRunning.value&&activeOnboarding.value?.phase!=='publishing'&&activeOnboarding.value?.status!=='cancelling')
-function phaseLabel(phase?:string){return({queued:'等待开始',testing:'验证连接',probing:'探测数据库能力',scanning:'扫描表结构',discovering:'发现关联关系',profiling:'核验关系证据',understanding_tables:'理解表与字段职责',researching:'验证关系依据',reading:'提取搜索线索',extracting_keywords:'提取关键词',organizing_recall_groups:'整理关键词召回组',organization_complete:'召回组整理完成',analyzing_large_groups:'自主分析大命中组',keywords_complete:'关键词提取完成',retrieval_complete:'关键词检索完成',discovery_complete:'关系发现完成',interrupted:'阶段任务已中断',comparing:'分批分析关联',expanding:'补充搜索线索',checking_references:'核查引用完整性',auditing_evidence:'复核新增证据',auditing_domains:'核查编号体系',cancelled:'已取消',cancelling:'正在取消',publishing:'正在发布关系',building:'生成单源本体',using_persisted_metadata:'读取已保存结构',complete:'关联关系已更新',complete_with_pending:'关联分析已完成，有待审核',failed:'处理失败',incomplete:'部分分析未完成，原生效关系保留',resuming:'恢复任务'} as Record<string,string>)[phase||'']||phase||'尚未开始'}
+const analysisDetail = computed(() => {
+  const job = activeOnboarding.value
+  if (job?.status === 'cancelling') return '正在停止任务，请稍候。'
+  if (job?.phase === 'publishing') return '正在发布本轮结果，请稍候。'
+  return stageProgress(job?.phase, job?.details?.stage_done, job?.details?.stage_total)
+    || '后台处理中，已扫描的数据表仍可正常查看。'
+})
 function statusLabel(status:string){return({healthy:'连接正常',unsafe:'账号权限过高',unverified:'等待验证',scan_only:'仅支持扫描'} as Record<string,string>)[status]||status}
 function statusTheme(status:string){return status==='healthy'?'success':status==='unsafe'?'danger':'warning'}
-async function loadSources(first=false,checkJobs=true){
+function analysisSummary(item:DataSource) {
+  const job = relationshipJob(item)
+  if (isModelingActive(job)) return { text:phaseLabel(job?.phase), tone:'working' }
+  if (!job) return { text:'尚未分析', tone:'muted' }
+  if (job.status === 'cancelled') return { text:'分析已取消', tone:'muted' }
+  if (job.status === 'failed') return { text:'分析失败', tone:'danger' }
+  if (isIncomplete(job)) return { text:'部分未完成', tone:'warning' }
+  if (job.status === 'completed_with_pending' || job.phase === 'complete_with_pending') return { text:'有待审核', tone:'warning' }
+  return { text:'分析已完成', tone:'success' }
+}
+function sourceRow(item:DataSource) {
+  const type = products.value.find(product => product.id === item.type)?.label || item.type
+  return {
+    key:item.id, name:item.name, type, meta:type, product:item.type, keywords:type+' '+item.type,
+    status:statusLabel(item.status), tone:statusTheme(item.status), count:item.objects, scanned:item.last_scan_at,
+    analysis:analysisSummary(item), source:item,
+  }
+}
+const directoryItems = computed(() => sources.value.map(sourceRow))
+const filteredSources = computed(() => {
+  const term = directorySearch.value.trim().toLowerCase()
+  return term ? directoryItems.value.filter(row =>
+    row.name.toLowerCase().includes(term) || row.keywords.toLowerCase().includes(term)
+  ) : directoryItems.value
+})
+watch(directorySearch, () => {
+  directoryScroll = 0
+  directoryGrid.value?.scrollTo(0, 0)
+})
+async function backToDirectory() {
+  const previousId = selectedId.value
+  selectedId.value = ''
+  activeTab.value = 'tables'
+  pageError.value = ''
+  await nextTick()
+  const grid = directoryGrid.value
+  if (!grid) return
+  grid.scrollTop = directoryScroll
+  const trigger = Array.from(grid.querySelectorAll<HTMLButtonElement>('.source-item')).find(el => el.dataset.key === previousId)
+  trigger?.focus({preventScroll: true})
+}
+async function loadSources(checkJobs=true){
   const items=(await api.get('/datasources')).data as DataSource[]
   await Promise.all(items.map(async item=>{
     const previous = sources.value.find(source => source.id === item.id)
@@ -93,7 +226,6 @@ async function loadSources(first=false,checkJobs=true){
   }))
   if(disposed)return
   sources.value=items
-  if(first&&!selectedId.value&&items.length)await selectSource(items[0])
 }
 function schedulePoll(){
   if(poller)clearTimeout(poller)
@@ -120,47 +252,88 @@ async function pollActiveJobs(){
         else pageError.value=cause.response?.data?.detail||'无法更新后台任务状态，将自动重试'
       }
     }))
-    if(finished&&!disposed)await loadSources(false,false)
+    if(finished&&!disposed)await loadSources(false)
   }catch(cause:any){if(!disposed)pageError.value=cause.response?.data?.detail||'无法刷新数据源'}
   finally{polling=false;schedulePoll()}
 }
 watch(()=>sources.value.filter(s=>isModelingActive(s.onboarding)).map(s=>`${s.id}:${s.onboarding?.id}`).join('|'),schedulePoll)
 
-async function selectSource(item:DataSource){pageError.value='';selectedId.value=item.id;connectionLoading.value=true;form.value={...emptyForm(),name:item.name,type:item.type};connectionState.value='idle';connectionMessage.value='';try{const connection=(await api.get(`/datasources/${item.id}/connection`)).data;if(selectedId.value!==item.id)return;form.value={...emptyForm(),...connection,name:item.name,type:item.type,password:''};detectedVersion.value=item.connection?.version||'';detectedProduct.value=item.connection?.product||''}catch(cause:any){if(selectedId.value===item.id)pageError.value=cause.response?.data?.detail||'无法读取数据源连接配置'}finally{if(selectedId.value===item.id)connectionLoading.value=false}}
-async function sourceCreated(created:any){try{await loadSources();const item=sources.value.find(source=>source.id===created.id);if(item)await selectSource(item)}catch(cause:any){pageError.value=cause.response?.data?.detail||'无法刷新数据源'}}
+let connectionRequest = 0
+async function selectSource(item:DataSource) {
+  if (directoryGrid.value) directoryScroll = directoryGrid.value.scrollTop
+  const request = ++connectionRequest
+  pageError.value = ''
+  selectedId.value = item.id
+  connectionLoading.value = true
+  form.value = {...emptyForm(), type:item.type}
+  detectedVersion.value = item.connection?.version || ''
+  detectedProduct.value = item.connection?.product || ''
+  connectionState.value = 'idle'
+  connectionMessage.value = ''
+  try {
+    const connection = (await api.get(`/datasources/${item.id}/connection`)).data
+    if (request !== connectionRequest || selectedId.value !== item.id) return
+    form.value = {...emptyForm(), ...connection, type:item.type, password:''}
+  } catch(cause:any) {
+    if (request === connectionRequest && selectedId.value === item.id) pageError.value = cause.response?.data?.detail || '无法读取数据源连接配置'
+  } finally {
+    if (request === connectionRequest) connectionLoading.value = false
+  }
+}
+async function sourceCreated(created:any) {
+  try {
+    await loadSources()
+    const item = sources.value.find(source => source.id === created.id)
+    if (item) {
+      directorySearch.value = ''
+      activeTab.value = 'tables'
+      await selectSource(item)
+    }
+  } catch(cause:any) { pageError.value = cause.response?.data?.detail || '无法刷新数据源' }
+}
 async function testConnection(){if(!selected.value||connectionLoading.value||connectionState.value==='testing')return;const sourceId=selected.value.id;connectionState.value='testing';connectionMessage.value='';pageError.value='';try{const result=(await api.post(`/datasources/${sourceId}/test`)).data;if(selectedId.value!==sourceId)return;detectedVersion.value=result.version||detectedVersion.value;detectedProduct.value=result.product||detectedProduct.value;connectionMessage.value=`连接成功${result.version?` · ${result.version}`:''}`;await loadSources();if(selectedId.value===sourceId)connectionState.value='success'}catch(cause:any){if(selectedId.value!==sourceId)return;connectionState.value='error';connectionMessage.value=cause.response?.data?.detail||cause.message||'连接失败'}}
-async function saveSource(){if(!selected.value||connectionLoading.value||creating.value)return;creating.value=true;pageError.value='';try{await api.patch(`/datasources/${selected.value.id}`,{name:form.value.name});await loadSources()}catch(cause:any){pageError.value=cause.response?.data?.detail||cause.message||'保存失败'}finally{creating.value=false}}
 async function modelingOperation(action:'scan'|'analyze'|'cancel'|'resume'){
   const item=selected.value;if(!item||modelingAction.value)return
   const job=action==='resume'||action==='cancel'?activeOnboarding.value:item.onboarding
   modelingAction.value=action;pageError.value=''
+  if (action === 'scan') submittingScanId.value = item.id
   try{
     const path=action==='resume'?`/datasources/${item.id}/onboarding/${job?.id}/resume`:action==='cancel'?`/datasources/${item.id}/onboarding/${job?.id}/cancel`:action==='analyze'?`/datasources/${item.id}/relationships/analyze`:`/datasources/${item.id}/rescan`
     const response = (await api.post(path)).data
     if (action === 'scan' && !isTableScan(item.onboarding)) item.relationshipJob = item.onboarding
     item.onboarding = response
     await loadSources()
-  }catch(cause:any){pageError.value=cause.response?.data?.detail||(action==='scan'?'扫描表信息失败':'任务操作失败，请重试')}finally{modelingAction.value=''}
+  }catch(cause:any){pageError.value=cause.response?.data?.detail||(action==='scan'?'扫描表信息失败':'任务操作失败，请重试')}
+  finally {
+    submittingScanId.value = ''
+    modelingAction.value = ''
+  }
 }
 async function resumeAnalysis(){await modelingOperation('resume')}
 async function rescan(){await modelingOperation('scan')}
-const analysisConfirmation=ref<DataSource|null>(null)
-function analyzeRelations(){if(selected.value&&!modelingBusy.value){pageError.value='';analysisConfirmation.value=selected.value}}
-async function confirmAnalysis(){if(analysisConfirmation.value?.id!==selected.value?.id)return;await modelingOperation('analyze');if(!pageError.value)analysisConfirmation.value=null}
-async function cancelModeling(){await modelingOperation('cancel')}
-
-const relationOperationsBusy=computed(()=>!!modelingAction.value || modelingBusy.value)
-const progressTarget=ref<{title:string;mode:'online';load:()=>Promise<any>}>()
-function openProgress(){
-  const item=selected.value, job=activeOnboarding.value
-  if(item && job) progressTarget.value={title:item.name,mode:'online',
-    load:async()=>(await api.get(`/datasources/${item.id}/onboarding/${job.id}/progress`)).data}
+const analysisConfirmation = ref<{id:string}|null>(null)
+function analyzeRelations(){
+  if (selected.value && !relationOperationsBusy.value) {
+    pageError.value=''
+    analysisConfirmation.value = {id:selected.value.id}
+  }
+}
+async function confirmAnalysis(){
+  if (!analysisConfirmation.value || analysisConfirmation.value.id !== selected.value?.id) return
+  await modelingOperation('analyze')
+  if (!pageError.value) analysisConfirmation.value=null
+}
+async function cancelModeling(){
+  await modelingOperation('cancel')
 }
 function sourceCatalogClient(){
-  return selected.value ? {client:api,path:`/datasources/${selected.value.id}`} : undefined
+  if(selected.value)return {client:api,path:`/datasources/${encodeURIComponent(selected.value.id)}`}
+  return null
 }
 
-const showTables=ref(false),tableQuery=ref(''),tablePage=ref(1),tablePageSize=ref(20),tableTotal=ref(0),tableItems=ref<any[]>([]),tableDetail=ref<any>(null),drawerLoading=ref(false)
+const tableDetail = ref<any>(null)
+const detailLoading = ref(false)
+let tableRequest = 0
 interface AnalysisScope {table_ids:string[]|null;total:number;selected:number;incremental:number;resumable?:boolean}
 const analysisScope=ref<AnalysisScope|null>(null)
 const scopeEditing=ref(false),scopeSaving=ref(false),scopeLoading=ref(false),scopeError=ref('')
@@ -169,10 +342,9 @@ const scopeSummary=computed(()=>{
   if(scopeLoading.value)return '正在读取…'
   const scope=analysisScope.value
   if(!scope)return '—'
-  return scope.table_ids===null ? `全部表（${scope.total} 张）` : `已选 ${scope.selected} / ${scope.total} 张表`
+  return scope.table_ids===null ? '全部表' : `已选 ${scope.selected} / ${scope.total} 张表`
 })
-const scopePageSelected=computed(()=>tableItems.value.length>0
-  && tableItems.value.every(table=>scopeSelection.value.has(table.id)))
+const canBrowse = computed(() => !!selected.value?.objects)
 const analysisScopePath='/relationships/analysis-scope'
 let scopeRequest=0
 async function loadAnalysisScope(){
@@ -190,32 +362,37 @@ async function loadAnalysisScope(){
     if(request===scopeRequest)scopeLoading.value=false
   }
 }
-watch(()=>sourceCatalogClient()?.path,()=>{
-  analysisScope.value=null
-  scopeLoading.value=false
-  showTables.value=false
-  scopeEditing.value=false
+function closeTableDrawer() {
+  ++tableRequest
+  detailLoading.value = false
+  tableDetail.value = null
+  scopeEditing.value = false
+}
+watch(() => sourceCatalogClient()?.path, () => {
+  connectionExpanded.value = false
+  analysisScope.value = null
+  scopeLoading.value = false
+  closeTableDrawer()
   void loadAnalysisScope()
-},{immediate:true})
-watch(relationOperationsBusy,(busy,wasBusy)=>{if(wasBusy&&!busy)void loadAnalysisScope()})
+}, { immediate: true })
+watch([relationOperationsBusy, selectedId], ([busy, id], [wasBusy, previousId]) => {
+  if (id === previousId && wasBusy && !busy) void loadAnalysisScope()
+})
+watch([scanPending, selectedId], ([pending, id], [wasPending, previousId]) => {
+  if (id === previousId && !pending && wasPending && scanJob.value?.status === 'completed') void tableList.value?.refresh()
+})
 function setScopeTable(id:string,checked:boolean){
   if(checked)scopeSelection.value.add(id)
   else scopeSelection.value.delete(id)
 }
-function selectScopePage(checked:boolean){
-  for(const table of tableItems.value)setScopeTable(table.id,checked)
-}
 async function editAnalysisScope(){
-  scopeEditing.value=true
   const openedFor=sourceCatalogClient()?.path
   if(!analysisScope.value)await loadAnalysisScope()
   if(openedFor!==sourceCatalogClient()?.path)return
   const saved=analysisScope.value?.table_ids
   scopeMode.value=saved ? 'custom' : 'all'
   scopeSelection.value=new Set(saved||[])
-  showTables.value=true
-  tableQuery.value=''
-  await loadTables(true)
+  scopeEditing.value=true
 }
 async function saveAnalysisScope(){
   const source=sourceCatalogClient()
@@ -228,153 +405,338 @@ async function saveAnalysisScope(){
     if(source.path===sourceCatalogClient()?.path){
       analysisScope.value=data
       scopeEditing.value=false
-      showTables.value=false
     }
   }catch(reason:any){
     if(source.path===sourceCatalogClient()?.path)scopeError.value=reason.response?.data?.detail||'保存关联分析范围失败'
   }finally{scopeSaving.value=false}
 }
-let tableRequest=0
-async function loadTables(reset=false){
-  const source=sourceCatalogClient()
-  if(!source)return
-  const request=++tableRequest
-  if(reset)tablePage.value=1
-  drawerLoading.value=true;tableDetail.value=null;tableItems.value=[];tableTotal.value=0
+async function openTableDetail(table: {id: string}) {
+  const source = sourceCatalogClient()
+  if (!source) return
+  const request = ++tableRequest
+  detailLoading.value = true
   try {
-    const {data}=await source.client.get(source.path+'/tables',{params:{page:tablePage.value,page_size:tablePageSize.value,query:tableQuery.value}})
-    if(request!==tableRequest||source.path!==sourceCatalogClient()?.path)return
-    tableItems.value=data.items;tableTotal.value=data.total
-  }catch(reason:any){if(request===tableRequest)pageError.value=reason.response?.data?.detail||'无法读取数据表'}
-  finally{if(request===tableRequest)drawerLoading.value=false}
+    const { data } = await source.client.get(source.path+'/tables/detail', { params: { table_id:table.id } })
+    if (request === tableRequest && source.path === sourceCatalogClient()?.path) tableDetail.value = data
+  } catch (reason:any) {
+    if (request !== tableRequest) return
+    const error = reason.response?.data?.detail || '无法读取表结构'
+    if (scopeEditing.value) scopeError.value = error
+    else pageError.value = error
+  } finally {
+    if (request === tableRequest) detailLoading.value = false
+  }
 }
-async function openTables(){scopeEditing.value=false;showTables.value=true;tableQuery.value='';await loadTables(true)}
-async function openTableDetail(table:any){
-  const source=sourceCatalogClient()
-  if(!source)return
-  const request=++tableRequest
-  drawerLoading.value=true
-  try {
-    const {data}=await source.client.get(source.path+'/tables/detail',{params:{table_id:table.id}})
-    if(request===tableRequest&&source.path===sourceCatalogClient()?.path)tableDetail.value=data
-  }catch(reason:any){if(request===tableRequest)pageError.value=reason.response?.data?.detail||'无法读取表结构'}
-  finally{if(request===tableRequest)drawerLoading.value=false}
-}
-function changeTablePage(value:number){tablePage.value=value;void loadTables()}
-function changeTablePageSize(value:number){tablePageSize.value=value;void loadTables(true)}
 
-const showRelations=ref(false),relationItems=ref<any[]>([]),relationPage=ref(1),relationTotal=ref(0),relationEditing=ref(false),relationBusy=ref(false),relationError=ref('')
+const relationsLoading = ref(false)
+const relationItems=ref<any[]>([]),relationPage=ref(1),relationTotal=ref(0),relationEditing=ref(false),relationBusy=ref(false),relationError=ref('')
 const relationStatus=ref<'all'|'accepted'|'pending'|'disabled'>('all')
 const relationCounts=ref<Record<string,number>>({all:0,accepted:0,pending:0,disabled:0})
 const relationForm=ref<any>({key_pairs:[]}),relationTables=ref<any[]>([]),relationColumns=ref<Record<string,any[]>>({source:[],target:[]})
 const knownCardinalities=['1:1','1:N','N:1','N:N']
-async function loadRelations(){if(!selected.value)return;const r=(await api.get(`/datasources/${selected.value.id}/relationships`,{params:{status:relationStatus.value,page:relationPage.value,page_size:20}})).data;relationItems.value=r.items;relationTotal.value=r.total;relationCounts.value=r.counts||{all:0,accepted:0,pending:0,disabled:0}}
+let relationshipRequest=0
+async function loadRelations() {
+  const source = sourceCatalogClient()
+  if (!source || activeTab.value !== 'relations' || !canBrowse.value) return
+  const request = ++relationshipRequest
+  relationsLoading.value = true
+  try {
+    const {data} = await source.client.get(source.path+'/relationships', {
+      params: { status:relationStatus.value, page:relationPage.value, page_size:20 },
+    })
+    if (request !== relationshipRequest || source.path !== sourceCatalogClient()?.path) return
+    relationError.value = ''
+    relationItems.value = data.items || []
+    relationTotal.value = data.total || 0
+    relationCounts.value = data.counts || {all:0,accepted:0,pending:0,disabled:0}
+  } catch (reason:any) {
+    if (request === relationshipRequest) {
+      relationItems.value = []
+      relationError.value = reason.response?.data?.detail || '无法读取关联关系'
+    }
+  } finally {
+    if (request === relationshipRequest) relationsLoading.value = false
+  }
+}
+watch([selectedId, activeTab, canBrowse], () => {
+  ++relationshipRequest
+  relationsLoading.value = false
+  relationEditing.value = false
+  relationStatus.value = 'all'
+  relationPage.value = 1
+  relationError.value = ''
+  relationItems.value = []
+  relationTotal.value = 0
+  relationCounts.value = {all:0,accepted:0,pending:0,disabled:0}
+  void loadRelations()
+})
+watch([analysisRunning, selectedId], ([running, id], [wasRunning, previousId]) => {
+  if (id === previousId && wasRunning && !running) void loadRelations()
+})
 async function changeRelationStatus(value:string|number){relationStatus.value=value as typeof relationStatus.value;relationPage.value=1;await loadRelations()}
-async function searchRelationTables(query=''){if(!selected.value)return;const r=(await api.get(`/datasources/${selected.value.id}/tables`,{params:{query,page:1,page_size:100,effective:true}})).data;relationTables.value=r.items.map((t:any)=>({label:t.id,value:t.id}))}
-async function openRelations(){showRelations.value=true;relationEditing.value=false;relationStatus.value='all';relationPage.value=1;relationError.value='';try{await loadRelations()}catch(e:any){relationError.value=e.response?.data?.detail||'无法读取关联关系'}}
-async function relationSide(side:'source'|'target'){const id=relationForm.value[side+'_table_id'];relationColumns.value[side]=id?(await api.get(`/datasources/${selected.value?.id}/tables/detail`,{params:{table_id:id}})).data.columns:[]}
-async function editSourceRelation(r?:any){relationError.value='';relationForm.value=r?JSON.parse(JSON.stringify(r)):{source_table_id:'',target_table_id:'',cardinality:'N:1',key_pairs:[{source:'',target:''}]};relationEditing.value=true;try{await searchRelationTables();for(const id of [r?.source_table_id,r?.target_table_id].filter(Boolean)){if(!relationTables.value.some(t=>t.value===id))relationTables.value.push({label:id,value:id})}await Promise.all([relationSide('source'),relationSide('target')])}catch(e:any){relationError.value=e.response?.data?.detail||'无法读取表字段'}}
-async function saveSourceRelation(){if(!selected.value)return;relationBusy.value=true;relationError.value='';try{const f=relationForm.value;const body={source_table_id:f.source_table_id,target_table_id:f.target_table_id,key_pairs:f.key_pairs,cardinality:f.cardinality};if(f.id)await api.put(`/datasources/${selected.value.id}/relationships/${f.id}`,body);else await api.post(`/datasources/${selected.value.id}/relationships`,body);relationEditing.value=false;await loadRelations()}catch(e:any){relationError.value=e.response?.data?.detail||'保存关系失败'}finally{relationBusy.value=false}}
+async function searchRelationTables(query=''){
+  const source=sourceCatalogClient()
+  if(!source)return
+  const {data}=await source.client.get(source.path+'/tables',{params:{query,page:1,page_size:100,effective:true}})
+  relationTables.value=data.items.map((t:any)=>({label:t.id,value:t.id}))
+}
+async function relationSide(side:'source'|'target'){
+  const source=sourceCatalogClient()
+  const id=relationForm.value[side+'_table_id']
+  relationColumns.value[side]=id&&source?(await source.client.get(source.path+'/tables/detail',{params:{table_id:id}})).data.columns:[]
+}
+async function editSourceRelation(r?:any){relationError.value='';relationForm.value=r?JSON.parse(JSON.stringify(r)):{source_table_id:'',target_table_id:'',cardinality:'N:1',key_pairs:[{source:'',target:''}],condition:''};relationEditing.value=true;try{await searchRelationTables();for(const id of [r?.source_table_id,r?.target_table_id].filter(Boolean)){if(!relationTables.value.some(t=>t.value===id))relationTables.value.push({label:id,value:id})}await Promise.all([relationSide('source'),relationSide('target')])}catch(e:any){relationError.value=e.response?.data?.detail||'无法读取表字段'}}
+async function saveSourceRelation(){
+  const source=sourceCatalogClient()
+  if(!source)return
+  relationBusy.value=true;relationError.value=''
+  try{
+    const f=relationForm.value
+    const body={source_table_id:f.source_table_id,target_table_id:f.target_table_id,key_pairs:f.key_pairs,cardinality:f.cardinality}
+    const path=source.path+'/relationships'
+    if(f.id)await source.client.put(`${path}/${encodeURIComponent(f.id)}`,body)
+    else await source.client.post(path,body)
+    relationEditing.value=false
+    await loadRelations()
+  }catch(e:any){relationError.value=e.response?.data?.detail||'保存关系失败'}
+  finally{relationBusy.value=false}
+}
 const disablingSourceRelation=ref<any>(null)
-async function decideSourceRelation(action:'approve'|'reject'|'disable'|'enable',r?:any){const target=r||disablingSourceRelation.value;if(!selected.value||!target)return;relationBusy.value=true;relationError.value='';try{await api.post(`/datasources/${selected.value.id}/relationships/${target.id}/decision`,{action});disablingSourceRelation.value=null;relationPage.value=1;await loadRelations()}catch(e:any){relationError.value=e.response?.data?.detail||'关系状态更新失败'}finally{relationBusy.value=false}}
-function relationStatusLabel(status:string){return({accepted:'已生效',pending:'待审核',disabled:'已停用'} as Record<string,string>)[status]||status}
-function relationStatusTheme(status:string){return status==='accepted'?'success':status==='pending'?'warning':'default'}
-
-const showDrivers=ref(false),editingDriverId=ref(''),driverFiles=ref<File[]>([]),driverConfig=ref(JSON.stringify({name:'',driver_class:'',version:'',enabled:false,dialect:'',readonly_strategy:'',pagination:'baseline',type_mapping:{},metadata_queries:{}},null,2))
-const driverKeys=['name','driver_class','version','enabled','dialect','readonly_strategy','pagination','type_mapping','metadata_queries']
-async function installDriver(){try{const value=JSON.parse(driverConfig.value);if(editingDriverId.value)await api.put(`/settings/database-drivers/${editingDriverId.value}`,value);else{const data=new FormData();data.append('config',driverConfig.value);driverFiles.value.forEach(file=>data.append('files',file));await api.post('/settings/database-drivers',data,{timeout:200000})}drivers.value=(await api.get('/settings/database-drivers')).data;editingDriverId.value=''}catch(cause:any){pageError.value=cause.response?.data?.detail||'驱动保存失败'}}
-function editDriver(driver:any){editingDriverId.value=driver.id;driverConfig.value=JSON.stringify(Object.fromEntries(driverKeys.filter(key=>key in driver).map(key=>[key,driver[key]])),null,2)}
-async function toggleDriver(driver:any){const value=Object.fromEntries(driverKeys.filter(key=>key in driver).map(key=>[key,driver[key]]));value.enabled=!driver.enabled;await api.put(`/settings/database-drivers/${driver.id}`,value);drivers.value=(await api.get('/settings/database-drivers')).data}
-onMounted(async()=>{try{products.value=(await api.get('/datasource-products')).data;drivers.value=(await api.get('/settings/database-drivers')).data;await loadSources(true);schedulePoll()}catch(cause:any){pageError.value=cause.response?.data?.detail||'无法加载数据源'}})
+async function decideSourceRelation(action:'approve'|'reject'|'disable'|'enable',r?:any){
+  const source=sourceCatalogClient()
+  const target=r||disablingSourceRelation.value
+  if(!source||!target)return
+  relationBusy.value=true;relationError.value=''
+  try {
+    await source.client.post(`${source.path}/relationships/${target.id}/decision`,{action})
+    disablingSourceRelation.value=null;relationPage.value=1
+    await loadRelations()
+  }catch(e:any){relationError.value=e.response?.data?.detail||'关系状态更新失败'}
+  finally{relationBusy.value=false}
+}
+onMounted(async()=>{
+  try {
+    products.value = (await api.get('/datasource-products')).data
+    drivers.value = (await api.get('/settings/database-drivers').catch(() => ({ data: [] }))).data
+    await loadSources()
+    schedulePoll()
+  } catch (cause:any) { pageError.value = cause.response?.data?.detail || '无法加载数据源' }
+  finally { initializing.value = false }
+})
 onUnmounted(()=>{disposed=true;if(poller)clearTimeout(poller)})
 </script>
 
 <template>
-  <div class="page management-page datasource-page">
-    <div class="page-header"><div><h1>数据源</h1><p>维护只读数据库连接，查看已扫描的表结构与关联关系。</p></div><div class="header-actions"><t-button v-if="hasRole('admin')" variant="outline" @click="showDrivers=true">驱动管理</t-button><t-button v-if="canManage" theme="primary" @click="createVisible=true">添加数据源</t-button></div></div>
-    <t-alert v-if="pageError" theme="error" :message="pageError" closable @close="pageError=''" />
-    <div class="workspace">
-      <aside class="source-sidebar"><div class="source-search"><t-input v-model="sourceSearch" clearable placeholder="搜索数据源"><template #prefix-icon><SearchIcon /></template></t-input></div><button v-for="item in filteredSources" :key="item.id" class="source-item" :class="{active:item.id===selectedId}" @click="selectSource(item)"><DatabaseIcon :type="item.type" /><span class="source-copy"><strong :title="item.name">{{ item.name }}</strong><small>{{ item.type }} · {{ item.objects }} 张表</small><small v-if="item.onboarding&&!isTableScan(item.onboarding)&&isModelingActive(item.onboarding)">{{ phaseLabel(item.onboarding.phase) }} {{ item.onboarding.progress }}%</small></span><i class="connection-dot" :class="item.status"></i></button><div v-if="!filteredSources.length" class="source-list-empty">
-        <template v-if="sourceSearch.trim() && sources.length">
-          <span>没有匹配的数据源</span>
-          <t-button size="small" variant="text" theme="primary" @click="sourceSearch=''">清除搜索</t-button>
-        </template>
-        <span v-else>暂无数据源</span>
-      </div></aside>
-      <div class="source-form-panel">
+  <div class="page management-page resource-page datasource-page">
+    <header class="studio-header">
+      <div class="studio-title">
         <template v-if="selected">
-          <div class="form-heading"><div class="source-title"><DatabaseIcon :type="selected.type" branded /><div><div class="source-title-line"><h2>{{selected.name}}</h2><t-tag :theme="statusTheme(selected.status) as any" variant="light">{{statusLabel(selected.status)}}</t-tag></div><p class="source-subtitle">{{products.find(p=>p.id===selected?.type)?.label||selected.type}} · {{selected.objects}} 张表</p></div></div>
-            <div class="resource-links">
-            <t-button variant="outline" :disabled="selected.objects<1" @click="openTables"><template #icon><DataBaseIcon /></template>查看数据表</t-button>
-            <t-button variant="outline" :disabled="selected.objects<1" @click="openRelations"><template #icon><LinkIcon /></template>查看关联关系</t-button>
-              <t-button v-if="hasRole('admin')" theme="danger" variant="text" @click="openDeleteSource(selected)">删除数据源</t-button>
+          <t-button shape="square" variant="text" aria-label="返回数据源目录" title="返回数据源目录" @click="backToDirectory">
+            <ArrowLeftIcon size="20px" />
+          </t-button>
+          <h1>
+            <ResourceSwitcher label="数据源" :items="directoryItems" :active-key="selectedId"
+                              @select="row => selectSource(row.source)" />
+          </h1>
+          <span class="entry-status" :class="statusTheme(selected.status)">{{ statusLabel(selected.status) }}</span>
+        </template>
+        <h1 v-else>数据源</h1>
+      </div>
+      <div class="studio-actions">
+        <t-button v-if="selected" variant="outline" @click="connectionExpanded=true">
+          <template #icon><LinkIcon /></template>连接详情
+        </t-button>
+        <DriverManager v-else-if="hasRole('admin')" @loaded="drivers=$event" />
+        <t-button v-if="!selected && canCreate" theme="primary" @click="createVisible=true"><template #icon><AddIcon aria-hidden="true" /></template>添加数据源</t-button>
+      </div>
+    </header>
+    <t-alert v-if="pageError" theme="error" :message="pageError" closable @close="pageError=''" />
+    <section v-if="!selected" class="source-directory" aria-label="数据源目录">
+      <div class="catalog-heading">
+        <h2 class="directory-label">全部数据源 <span>{{ filteredSources.length }}</span></h2>
+        <t-input v-model="directorySearch" clearable placeholder="搜索数据源" aria-label="搜索数据源">
+          <template #prefix-icon><SearchIcon /></template>
+        </t-input>
+      </div>
+      <div ref="directoryGrid" class="source-grid">
+        <article v-for="item in filteredSources" :key="item.key" class="source-card">
+          <button type="button" class="source-item" :data-key="item.key" @click="selectSource(item.source)">
+            <span class="card-heading" :class="{ 'has-actions': canManage || canDelete }">
+              <span class="engine"><DatabaseIcon :type="item.product" /></span>
+              <span class="entry-status" :class="item.tone">{{ item.status }}</span>
+            </span>
+            <strong class="entry-name" :title="item.name">{{ item.name }}</strong>
+            <span class="card-meta">
+              <span>{{ item.type }}</span>
+              <span v-if="isTableScan(item.source.onboarding) && isModelingActive(item.source.onboarding)">扫描中…</span>
+              <span v-else-if="item.scanned" :title="'最近扫描 '+new Date(item.scanned).toLocaleString()">
+                扫描于 {{ directoryTime(item.scanned) }}
+              </span>
+            </span>
+            <span class="card-footer">
+              <span>{{ item.count == null ? '—' : item.count + ' 张表' }}</span>
+              <span class="entry-analysis" :class="item.analysis.tone" :title="item.analysis.text">
+                {{ item.analysis.tone === 'working' ? '分析中' : item.analysis.text }}
+              </span>
+            </span>
+          </button>
+          <t-popup v-if="canManage || canDelete" trigger="click" placement="bottom-right" destroy-on-close
+                   :visible="actionSourceId === item.key" @visible-change="toggleActions(item.key, $event)"
+                   :overlay-inner-style="{padding: '4px'}">
+            <button type="button" class="card-more" :aria-label="item.name + '的更多操作'"
+                    :aria-expanded="actionSourceId === item.key" title="更多操作"
+                    :aria-controls="actionSourceId === item.key ? 'source-actions-' + item.key : undefined"
+                    @keydown.tab.exact="focusActions($event, item.key)" @keydown.esc="closeActions">
+              <EllipsisIcon aria-hidden="true" />
+            </button>
+            <template #content>
+              <div :id="'source-actions-' + item.key" class="card-actions" role="group"
+                   :aria-label="item.name + '的操作'" @keydown.esc="closeActions">
+                <button v-if="canManage" type="button" @click="openRenameSource(item.source)">
+                  <EditIcon aria-hidden="true" />编辑名称
+                </button>
+                <button v-if="canDelete" type="button" class="remove" @click="openDeleteSource(item.source)">
+                  <DeleteIcon aria-hidden="true" />删除
+                </button>
+              </div>
+            </template>
+          </t-popup>
+          <button v-if="item.analysis.tone === 'working'" type="button" class="quick-progress"
+                  @click="openProgress(item.source)">查看进度</button>
+        </article>
+        <div v-if="!filteredSources.length" class="directory-empty" role="status">
+          <t-loading v-if="initializing" text="正在加载…" />
+          <template v-else-if="directorySearch">
+            没有匹配的数据源
+            <t-button variant="text" theme="primary" @click="directorySearch=''">清除筛选</t-button>
+          </template>
+          <template v-else>
+            <DataBaseIcon size="34px" aria-hidden="true" />
+            <strong>暂无可用数据源</strong>
+            <span v-if="canCreate">点击「添加数据源」配置数据库连接。</span>
+          </template>
+        </div>
+      </div>
+    </section>
+    <section v-else class="source-form-panel studio-panel">
+      <div class="studio-tabs" role="group" aria-label="数据源管理">
+        <button type="button" :aria-pressed="activeTab==='tables'" @click="activeTab='tables'">数据表 <span>{{ selected.objects ?? 0 }}</span></button>
+        <button type="button" :aria-pressed="activeTab==='relations'" @click="activeTab='relations'">关联关系</button>
+        <button v-if="canManage" type="button" :aria-pressed="activeTab==='dictionary'" @click="activeTab='dictionary'">数据字典</button>
+      </div>
+      <div class="task-panel">
+        <template v-if="activeTab==='tables'">
+          <div v-if="scanPending" class="scan-activity" role="progressbar" aria-label="正在扫描表信息"></div>
+          <SourceTableList ref="tableList" :source-id="selected.id" :can-browse="canBrowse"
+                           @detail="openTableDetail" @error="pageError=$event">
+            <div class="scan-info">
+              <span v-if="scanPending" role="status">正在获取最新表结构…</span>
+              <span v-else-if="scanOutcome" class="scan-outcome" :role="scanOutcome.success ? 'status' : 'alert'"
+                    :class="{success:scanOutcome.success, 'error-text':!scanOutcome.success && scanJob?.status!=='cancelled'}">{{ scanOutcome.message }}</span>
+              <span v-else>{{ selected?.last_scan_at ? '最近扫描 ' + directoryTime(selected.last_scan_at) : '尚无扫描记录' }}</span>
+              <small v-if="selected?.last_scan_at && (scanOutcome || scanPending)" class="compact-time">最近扫描 {{ directoryTime(selected.last_scan_at) }}</small>
+            </div>
+            <t-button v-if="canManage" variant="outline" aria-label="重新扫描表信息"
+                      :aria-busy="scanPending" :loading="scanPending" :disabled="relationOperationsBusy" @click="rescan">
+              <template v-if="!scanPending" #icon><RefreshIcon/></template>
+              {{ scanPending ? '正在扫描表信息' : '重新扫描' }}
+            </t-button>
+          </SourceTableList>
+        </template>
+        <section v-else-if="activeTab==='relations'" class="relations-workspace">
+          <t-alert v-if="relationError" theme="error" :message="relationError" />
+          <div class="relation-tools">
+            <div v-if="canManage" class="scope-line">
+              <span>分析与问数范围</span>
+              <strong class="analysis-scope-summary">{{ scopeSummary }}</strong>
+              <t-button variant="text" theme="primary" size="small" aria-label="修改关联分析范围"
+                        :disabled="relationOperationsBusy || scopeLoading || !canBrowse" @click="editAnalysisScope">修改</t-button>
+              <span v-if="scopeError" class="error-text">{{ scopeError }}</span>
+            </div>
+            <div class="tool-actions">
+              <t-button v-if="canManage" theme="primary" :disabled="relationOperationsBusy || !canBrowse" @click="editSourceRelation()">添加关联关系</t-button>
+              <t-button v-if="canManage" variant="outline" :disabled="relationOperationsBusy" :loading="modelingAction==='analyze'" @click="analyzeRelations">AI构建关联关系</t-button>
             </div>
           </div>
-          <div class="source-overview">
-            <section class="connection-panel detail-panel">
-              <div class="detail-panel-heading"><h3>连接信息</h3><t-button variant="outline" :loading="connectionState==='testing'" @click="testConnection"><template #icon><LinkIcon/></template>测试连接</t-button></div>
-              <dl class="connection-facts"><div><dt>数据库类型</dt><dd>{{products.find(p=>p.id===form.type)?.label||form.type}}</dd></div><div><dt>数据库版本</dt><dd>{{[detectedProduct,detectedVersion].filter(Boolean).join(' ')||'连接测试后自动识别'}}</dd></div><div><dt>数据库地址</dt><dd>{{form.host||'—'}}</dd></div><div><dt>端口</dt><dd>{{form.port||'—'}}</dd></div><div><dt>{{form.type==='oracle'?'服务名（Service Name）':'数据库名'}}</dt><dd>{{form.database||'—'}}</dd></div><div><dt>用户名</dt><dd>{{form.username||'—'}}</dd></div></dl>
-              <details class="advanced"><summary>更多连接信息</summary><dl class="connection-facts"><div><dt>Schema</dt><dd>{{form.schema_name||'默认'}}</dd></div><div><dt>Catalog</dt><dd>{{form.catalog||'默认'}}</dd></div><div v-if="form.compatibility_mode"><dt>兼容模式</dt><dd>{{form.compatibility_mode}}</dd></div><div v-if="form.type==='jdbc'"><dt>JDBC 驱动</dt><dd>{{drivers.find(d=>d.id===form.driver_id)?.name||'默认驱动'}}</dd></div></dl></details>
-              <details v-if="canManage" :key="selected.id" class="advanced rename-source">
-                <summary>编辑名称</summary>
-                <div class="source-name-row">
-                  <label>数据源名称<t-input v-model="form.name" /></label>
-                  <t-button theme="primary" :loading="creating" :disabled="connectionLoading || !form.name.trim() || form.name === selected.name" @click="saveSource">保存名称</t-button>
-                </div>
-              </details>
-              <div v-if="connectionState!=='idle'" class="connection-result" :class="connectionState"><span class="result-dot"></span><strong>{{connectionState==='testing'?'正在测试连接':connectionMessage}}</strong></div>
-            </section>
-            <section class="task-panel detail-panel">
-              <div class="detail-panel-heading">
-                <h3>任务执行情况</h3>
-                <t-tag variant="light" :theme="analysisRunning ? 'primary' : activeOnboarding?.status === 'failed' ? 'danger' : onlineAnalysisIncomplete ? 'warning' : 'default'">
-                  {{ analysisRunning ? '进行中' : activeOnboarding?.status === 'cancelled' ? '已取消' : activeOnboarding?.status === 'failed' ? '失败' : onlineAnalysisIncomplete ? '部分未完成' : activeOnboarding ? '已结束' : '尚无关联分析' }}
+          <section v-if="activeOnboarding" class="task-state" aria-label="任务执行情况">
+            <div class="task-info">
+              <div class="task-phase">
+                <RelationIcon aria-hidden="true" /><strong>关联分析</strong>
+                <t-tag variant="light" :theme="analysisRunning ? 'primary' : activeOnboarding.status === 'failed' ? 'danger' : analysisIncomplete ? 'warning' : activeOnboarding.status==='cancelled' ? 'default' : 'success'">
+                  {{ analysisRunning ? '进行中' : activeOnboarding.status === 'cancelled' ? '已取消' : activeOnboarding.status === 'failed' ? '失败' : analysisIncomplete ? '部分未完成' : '已结束' }}
                 </t-tag>
-              </div>
-              <div v-if="activeOnboarding" class="task-state">
-                <div v-if="activeOnboarding.status === 'cancelled'" class="task-stop">
-                  <span v-if="activeOnboarding.progress != null">停止于 {{ activeOnboarding.progress }}%</span>
-                  <t-button variant="text" theme="primary" size="small" @click="openProgress">查看进度</t-button>
-                  <span>已有生效关联保持可用。</span>
-                </div>
-                <template v-else>
-                  <div class="task-phase">
-                    <strong>{{ phaseLabel(activeOnboarding.phase) }}</strong>
-                    <span v-if="analysisRunning">{{ activeOnboarding.progress || 0 }}%</span>
-                    <t-button variant="text" theme="primary" size="small" @click="openProgress">查看进度</t-button>
-                  </div>
-                  <t-progress v-if="analysisRunning" :percentage="activeOnboarding.progress || 0" :label="false" size="small" />
-                  <p v-if="analysisRunning">{{ activeOnboarding.status === 'cancelling' ? '正在停止任务，请稍候。' : activeOnboarding.phase === 'publishing' ? '正在发布本轮结果，请稍候。' : '后台处理中，已扫描的数据表仍可正常查看。' }}</p>
+                <span v-if="activeOnboarding.status === 'cancelled'" class="resource-note">已有生效关联保持可用。</span>
+                <span v-else>{{ phaseLabel(activeOnboarding.phase) }}</span>
+                <template v-if="canManage">
+                  <t-button v-if="(activeOnboarding.status==='failed'||analysisIncomplete)&&activeOnboarding.details?.checkpoint_ref" variant="text" theme="primary" size="small" :loading="modelingAction==='resume'" :disabled="relationOperationsBusy" @click="resumeAnalysis">继续上次分析</t-button>
+                  <t-button v-if="analysisRunning" theme="danger" variant="text" size="small" :loading="modelingAction==='cancel'||activeOnboarding.status==='cancelling'" :disabled="!canCancelModeling||!!modelingAction" @click="cancelModeling">取消任务</t-button>
                 </template>
-                <p v-if="!analysisRunning && onlineAnalysisIncomplete && activeOnboarding.details?.relationships_updated">已发布本轮确认的关联。可继续处理未完成批次。</p>
-                <p v-if="activeOnboarding.error" class="error-text">{{ activeOnboarding.error }}</p>
               </div>
-              <dl class="task-facts">
-                <div><dt>已扫描数据表</dt><dd>{{ selected.objects }}</dd></div>
-                <div><dt>最近扫描</dt><dd>{{ selected.last_scan_at ? new Date(selected.last_scan_at).toLocaleString() : '暂无记录' }}</dd></div>
-              </dl>
-              <div v-if="canManage" class="analysis-scope-summary">
-                <span>关联分析范围</span><strong>{{ scopeSummary }}</strong>
-                <t-button variant="text" theme="primary" size="small" aria-label="修改关联分析范围"
-                          :disabled="relationOperationsBusy || scopeLoading || !selected.objects" @click="editAnalysisScope">修改</t-button>
-              </div>
-              <div v-if="canManage" class="task-actions"><t-button variant="outline" :disabled="modelingBusy||!!modelingAction" @click="rescan"><template #icon><RefreshIcon/></template>重新扫描表信息</t-button><t-button variant="outline" :loading="modelingAction==='analyze'" :disabled="modelingBusy||!!modelingAction" @click="analyzeRelations">重新分析关联关系</t-button><t-button v-if="(activeOnboarding?.status==='failed'||onlineAnalysisIncomplete)&&activeOnboarding?.details?.checkpoint_ref" variant="outline" :loading="modelingAction==='resume'" :disabled="modelingBusy||!!modelingAction" @click="resumeAnalysis">继续上次分析</t-button><t-button v-if="analysisRunning" theme="danger" variant="outline" :loading="modelingAction==='cancel'||activeOnboarding?.status==='cancelling'" :disabled="!canCancelModeling||!!modelingAction" @click="cancelModeling">取消任务</t-button></div>
-              <p v-if="scanOutcome" class="scan-outcome" :class="{ 'error-text': !scanOutcome.success }" role="status">{{ scanOutcome.message }}</p>
-            </section>
-          </div>
-        </template><div v-else class="blank-state"><DataBaseIcon size="48px"/><h3>选择一个数据源</h3><p>从左侧选择数据源查看详情，或点击右上角添加数据源。</p></div>
+              <p v-if="analysisRunning">{{ analysisDetail }}</p>
+              <p v-if="!analysisRunning && analysisIncomplete && activeOnboarding.details?.relationships_updated">已发布本轮确认的关联。可继续处理未完成批次。</p>
+              <p v-if="activeOnboarding.error" class="error-text">{{ activeOnboarding.error }}</p>
+            </div>
+            <t-button variant="text" theme="primary" size="small" @click="openProgress()">
+              查看进度<ChevronRightIcon aria-hidden="true" />
+            </t-button>
+          </section>
+          <t-tabs :value="relationStatus" @change="changeRelationStatus"><t-tab-panel value="all" :label="`全部 ${relationCounts.all||0}`" /><t-tab-panel value="accepted" :label="`已生效 ${relationCounts.accepted||0}`" /><t-tab-panel value="pending" :label="`待审核 ${relationCounts.pending||0}`" /><t-tab-panel value="disabled" :label="`已停用 ${relationCounts.disabled||0}`" /></t-tabs>
+          <div class="relation-list"><RelationshipCard v-for="r in relationItems" :key="r.id" :source-table="r.source_table_id" :target-table="r.target_table_id" :source-fields="r.source_columns" :target-fields="r.target_columns" :cardinality="r.cardinality" :status="r.status" :reason="r.decision_reason" :busy="relationOperationsBusy||relationBusy" :can-manage="canManage" @edit="editSourceRelation(r)" @decision="action=>action==='disable'?disablingSourceRelation=r:decideSourceRelation(action,r)" /><t-loading v-if="relationsLoading" text="正在读取关联关系…" /><div v-else-if="!relationItems.length" class="empty-list">暂无关联关系</div></div>
+          <t-pagination v-if="relationTotal" v-model="relationPage" :total="relationTotal" :page-size="20"
+                        :show-page-size="false" @current-change="loadRelations" />
+        </section>
+        <SourceDictionary v-else-if="canManage" :key="selected.id" :source-id="selected.id" />
       </div>
-    </div>
+    </section>
 
+    <t-dialog v-model:visible="connectionExpanded" destroy-on-close header="连接详情" width="min(650px, 94vw)" :footer="false">
+      <t-loading v-if="connectionLoading" text="正在读取连接…" />
+      <template v-else>
+        <dl class="connection-facts">
+          <div><dt>数据库地址</dt><dd>{{ form.host || '—' }}</dd></div>
+          <div><dt>{{ form.type==='oracle' ? '服务名（Service Name）' : '数据库名' }}</dt><dd>{{ form.database || '—' }}</dd></div>
+          <div><dt>用户名</dt><dd>{{ form.username || '—' }}</dd></div>
+          <div><dt>数据库版本</dt><dd>{{ [detectedProduct,detectedVersion].filter(Boolean).join(' ') || '连接测试后自动识别' }}</dd></div>
+          <div><dt>端口</dt><dd>{{ form.port || '—' }}</dd></div>
+          <div><dt>Schema</dt><dd>{{ form.schema_name || '默认' }}</dd></div>
+          <div><dt>Catalog</dt><dd>{{ form.catalog || '默认' }}</dd></div>
+          <div v-if="form.compatibility_mode"><dt>兼容模式</dt><dd>{{ form.compatibility_mode }}</dd></div>
+          <div v-if="form.type==='jdbc'"><dt>JDBC 驱动</dt><dd>{{ drivers.find(d=>d.id===form.driver_id)?.name || '默认驱动' }}</dd></div>
+        </dl>
+        <div v-if="connectionState!=='idle'" class="connection-result" role="status" :class="connectionState">
+          <span class="result-dot"></span><strong>{{connectionState==='testing'?'正在测试连接':connectionMessage}}</strong>
+        </div>
+        <div class="form-actions">
+          <t-button variant="outline" @click="connectionExpanded=false">关闭</t-button>
+          <t-button theme="primary" :loading="connectionState==='testing'" @click="testConnection">测试连接</t-button>
+        </div>
+      </template>
+    </t-dialog>
+    <t-dialog :visible="!!renamingSource" header="编辑数据源名称" width="min(440px, 94vw)" :footer="false"
+              :close-on-overlay-click="!renameBusy" :close-btn="!renameBusy" :close-on-esc-keydown="!renameBusy"
+              destroy-on-close @opened="renameInput?.focus()" @close="renamingSource = null">
+      <div class="rename-source">
+        <label>数据源名称
+          <t-input ref="renameInput" v-model="renameValue" placeholder="填写数据源名称"
+                   :maxlength="200" :disabled="renameBusy" @change="renameError = ''" @enter="renameSource"
+                   :status="!renameValue.trim() || renameError ? 'error' : 'default'"
+                   :tips="!renameValue.trim() ? '请输入数据源名称' : renameError" />
+        </label>
+        <div class="form-actions">
+          <t-button variant="outline" :disabled="renameBusy" @click="renamingSource = null">取消</t-button>
+          <t-button theme="primary" :loading="renameBusy" :disabled="!canSaveName" @click="renameSource">保存</t-button>
+        </div>
+      </div>
+    </t-dialog>
     <DeleteResourceDialog kind="数据源" :name="deletingSource?.name || ''" :busy="deletionBusy"
                           :error="deletionError" @confirm="deleteSource" @cancel="deletingSource = null" />
     <DataSourceCreateDialog v-model:visible="createVisible" :products="products" :drivers="drivers" @created="sourceCreated" />
 
-    <t-drawer :close-btn="!scopeSaving" :close-on-esc-keydown="!scopeSaving" :visible="showTables"
-              :header="tableDetail ? '表结构详情' : scopeEditing ? `${selected?.name||''} · 关联分析范围` : `${selected?.name||''} · 数据表`"
-              :footer="false" size="min(1040px, 96vw)" @close="showTables=false">
-      <div v-if="!tableDetail" class="drawer-body management-controls">
-        <div v-if="scopeEditing" class="scope-toolbar">
+    <t-drawer lazy destroy-on-close :close-btn="!scopeSaving" :close-on-esc-keydown="!scopeSaving" :close-on-overlay-click="!scopeSaving"
+              :visible="scopeEditing || !!tableDetail || detailLoading" :footer="false" size="min(1040px, 96vw)"
+              :header="tableDetail || detailLoading ? '表结构详情' : `${selected?.name||''} · 关联分析范围`" @close="closeTableDrawer">
+      <div v-if="scopeEditing && selected" v-show="!tableDetail && !detailLoading" class="drawer-body management-controls">
+        <div class="scope-toolbar">
           <t-radio-group v-model="scopeMode" :disabled="scopeSaving">
             <t-radio value="all">全部表</t-radio>
             <t-radio value="custom">指定表</t-radio>
@@ -382,48 +744,18 @@ onUnmounted(()=>{disposed=true;if(poller)clearTimeout(poller)})
           <span v-if="scopeMode==='custom'" role="status">已选 {{ scopeSelection.size }} 张表</span>
           <span>保存后，新的查询仅使用范围内的数据表。</span>
         </div>
-        <t-alert v-if="scopeEditing && scopeError" theme="error" :message="scopeError" />
-        <div class="drawer-toolbar">
-          <t-input v-model="tableQuery" clearable placeholder="搜索表名、Schema 或说明" @enter="loadTables(true)">
-            <template #prefix-icon><SearchIcon /></template>
-          </t-input>
-          <t-button @click="loadTables(true)">搜索</t-button>
-          <t-checkbox v-if="scopeEditing && scopeMode==='custom'" :checked="scopePageSelected"
-                      :disabled="drawerLoading || scopeSaving || !tableItems.length" @change="selectScopePage($event===true)">选择本页</t-checkbox>
-        </div>
-        <div class="data-table">
-          <div class="table-row table-head"><span>表名</span><span>类型</span><span>说明</span><span>字段数</span><span></span></div>
-          <div v-for="table in tableItems" :key="table.id" class="table-row">
-            <span>
-              <t-checkbox v-if="scopeEditing && scopeMode==='custom'" :checked="scopeSelection.has(table.id)"
-                          :disabled="scopeSaving" @change="setScopeTable(table.id,$event===true)">
-                {{ [table.schema,table.name].filter(Boolean).join('.') }}
-              </t-checkbox>
-              <strong v-else>{{ [table.schema,table.name].filter(Boolean).join('.') }}</strong>
-              <small>{{ table.primary_keys?.length?`${table.primary_keys.some((key:any)=>key.enforced===false)?'主键声明（未验证）':'主键'}：${table.primary_keys.flatMap((key:any)=>key.columns||[]).join(', ')}`:'未声明主键' }}</small>
-            </span>
-            <span>{{ table.kind||'TABLE' }}</span><span>{{ table.description||'—' }}</span><span>{{ table.column_count }}</span>
-            <span><t-button variant="text" @click="openTableDetail(table)">查看 Schema</t-button></span>
-          </div>
-        </div>
-        <t-pagination :current="tablePage" :page-size="tablePageSize" :total="tableTotal"
-                      :page-size-options="[10,20,50,100]" @current-change="changeTablePage" @page-size-change="changeTablePageSize" />
-        <div v-if="scopeEditing" class="scope-toolbar">
-          <t-button variant="outline" :disabled="scopeSaving" @click="showTables=false">取消</t-button>
+        <t-alert v-if="scopeError" theme="error" :message="scopeError" />
+        <SourceTableList :source-id="selected.id" :can-browse="canBrowse" :scope-mode="scopeMode" :selection="scopeSelection"
+                         :saving="scopeSaving" @toggle="setScopeTable" @detail="openTableDetail" @error="scopeError=$event" />
+        <div class="scope-toolbar">
+          <t-button variant="outline" :disabled="scopeSaving" @click="closeTableDrawer">取消</t-button>
           <t-button theme="primary" :loading="scopeSaving"
                     :disabled="!analysisScope || relationOperationsBusy || (scopeMode==='custom' && !scopeSelection.size)"
                     @click="saveAnalysisScope">保存分析范围</t-button>
         </div>
       </div>
-      <div v-else class="schema-detail management-controls"><t-button variant="text" @click="tableDetail=null">← 返回表目录</t-button><div class="schema-title"><h3>{{ [tableDetail.schema,tableDetail.name].filter(Boolean).join('.') }}</h3><p>{{ tableDetail.description||'暂无表说明' }}</p></div><div class="column-table"><div class="column-head"><span>字段</span><span>类型</span><span>可空</span><span>说明</span></div><div v-for="column in tableDetail.columns||[]" :key="column.name" class="column-line"><code>{{ column.name }}</code><span>{{ column.raw_type||column.type }}</span><span>{{ column.nullable?'是':'否' }}</span><span>{{ column.description||column.comment||'—' }}</span></div></div><div class="constraint-grid"><article><h4>主键</h4><pre>{{ JSON.stringify(tableDetail.primary_keys||[],null,2) }}</pre></article><article><h4>唯一约束</h4><pre>{{ JSON.stringify(tableDetail.unique_constraints||[],null,2) }}</pre></article><article><h4>外键</h4><pre>{{ JSON.stringify(tableDetail.foreign_keys||[],null,2) }}</pre></article><article><h4>索引</h4><pre>{{ JSON.stringify(tableDetail.indexes||[],null,2) }}</pre></article></div></div>
-    </t-drawer>
-
-    <t-drawer :close-btn="true" :close-on-esc-keydown="true" v-model:visible="showRelations" :header="`${selected?.name||''} · 关联关系`" :footer="false" size="min(1040px,96vw)">
-      <div class="drawer-body management-controls"><t-alert v-if="relationError" theme="error" :message="relationError" />
-      <div class="drawer-toolbar"><t-button v-if="canManage" theme="primary" :disabled="modelingBusy" @click="editSourceRelation()">添加关联关系</t-button><t-button v-if="canManage" :disabled="modelingBusy||!!modelingAction" :loading="modelingAction==='analyze'" @click="analyzeRelations">重新分析关联关系</t-button><t-button v-if="canManage&&canCancelModeling" theme="danger" @click="cancelModeling">取消任务</t-button></div>
-      <t-tabs :value="relationStatus" @change="changeRelationStatus"><t-tab-panel value="all" :label="`全部 ${relationCounts.all||0}`" /><t-tab-panel value="accepted" :label="`已生效 ${relationCounts.accepted||0}`" /><t-tab-panel value="pending" :label="`待审核 ${relationCounts.pending||0}`" /><t-tab-panel value="disabled" :label="`已停用 ${relationCounts.disabled||0}`" /></t-tabs>
-      <div class="relation-list"><RelationshipCard v-for="r in relationItems" :key="r.id" :source-table="r.source_table_id" :target-table="r.target_table_id" :source-fields="r.source_columns" :target-fields="r.target_columns" :cardinality="r.cardinality" :status="r.status" :reason="r.decision_reason" :busy="modelingBusy||relationBusy" :can-manage="canManage" @edit="editSourceRelation(r)" @decision="action=>action==='disable'?disablingSourceRelation=r:decideSourceRelation(action,r)" /><div v-if="!relationItems.length" class="empty-list">暂无关联关系</div></div>
-      <t-pagination v-model="relationPage" :total="relationTotal" :page-size="20" @current-change="loadRelations" /></div>
+      <t-loading v-if="detailLoading" text="正在读取表结构…" />
+      <div v-else-if="tableDetail" class="schema-detail management-controls"><t-button variant="text" @click="tableDetail=null">← 返回表目录</t-button><div class="schema-title"><h3>{{ [tableDetail.schema,tableDetail.name].filter(Boolean).join('.') }}</h3><p>{{ tableDetail.description||'暂无表说明' }}</p></div><div class="column-table"><div class="column-head"><span>字段</span><span>类型</span><span>可空</span><span>说明</span></div><div v-for="column in tableDetail.columns||[]" :key="column.name" class="column-line"><code>{{ column.name }}</code><span>{{ column.raw_type||column.type }}</span><span>{{ column.nullable?'是':'否' }}</span><span>{{ column.description||column.comment||'—' }}</span></div></div><div class="constraint-grid"><article><h4>主键</h4><pre>{{ JSON.stringify(tableDetail.primary_keys||[],null,2) }}</pre></article><article><h4>唯一约束</h4><pre>{{ JSON.stringify(tableDetail.unique_constraints||[],null,2) }}</pre></article><article><h4>外键</h4><pre>{{ JSON.stringify(tableDetail.foreign_keys||[],null,2) }}</pre></article><article><h4>索引</h4><pre>{{ JSON.stringify(tableDetail.indexes||[],null,2) }}</pre></article></div></div>
     </t-drawer>
     <t-dialog v-model:visible="relationEditing" :header="relationForm.id?'编辑关联关系':'添加关联关系'" width="min(800px, 94vw)" :footer="false" :close-on-overlay-click="!relationBusy" :close-btn="!relationBusy" :close-on-esc-keydown="!relationBusy">
       <div class="relation-editor management-controls">
@@ -431,67 +763,291 @@ onUnmounted(()=>{disposed=true;if(poller)clearTimeout(poller)})
         <div class="form-grid"><label>来源表<t-select v-model="relationForm.source_table_id" filterable :options="relationTables" @search="searchRelationTables" @change="relationSide('source')" /></label><label>目标表<t-select v-model="relationForm.target_table_id" filterable :options="relationTables" @search="searchRelationTables" @change="relationSide('target')" /></label><label>关联基数<t-select v-model="relationForm.cardinality" :options="knownCardinalities.map(v=>({label:v,value:v}))" placeholder="请选择明确基数" /></label></div>
         <h3>关联条件</h3><div v-for="(pair,i) in relationForm.key_pairs" :key="i" class="pair-row"><t-select v-model="pair.source" filterable :options="relationColumns.source.map(c=>({label:c.name,value:c.name}))" /><span>=</span><t-select v-model="pair.target" filterable :options="relationColumns.target.map(c=>({label:c.name,value:c.name}))" /><t-button variant="text" :disabled="relationForm.key_pairs.length===1" @click="relationForm.key_pairs.splice(i,1)">移除</t-button></div>
         <t-button :disabled="relationForm.key_pairs.length>=8" @click="relationForm.key_pairs.push({source:'',target:''})">添加字段对</t-button>
-        <div class="form-actions"><t-button :disabled="relationBusy" @click="relationEditing=false">取消</t-button><t-button :loading="relationBusy" :disabled="modelingBusy||!knownCardinalities.includes(relationForm.cardinality)||!relationForm.source_table_id||!relationForm.target_table_id||relationForm.key_pairs.some((p:any)=>!p.source||!p.target)" theme="primary" @click="saveSourceRelation">保存并生效</t-button></div>
+        <div class="form-actions"><t-button :disabled="relationBusy" @click="relationEditing=false">取消</t-button><t-button :loading="relationBusy" :disabled="relationOperationsBusy||!knownCardinalities.includes(relationForm.cardinality)||!relationForm.source_table_id||!relationForm.target_table_id||relationForm.key_pairs.some((p:any)=>!p.source||!p.target)" theme="primary" @click="saveSourceRelation">保存并生效</t-button></div>
       </div>
     </t-dialog>
-    <t-dialog :visible="!!analysisConfirmation" header="确认重新分析关联关系" :confirm-btn="{content:'确认分析',loading:modelingAction==='analyze'}" :cancel-btn="{disabled:!!modelingAction}" :close-btn="!modelingAction" :close-on-overlay-click="!modelingAction" :close-on-esc-keydown="!modelingAction" @confirm="confirmAnalysis" @cancel="analysisConfirmation=null" @close="analysisConfirmation=null"><p v-if="analysisScope?.incremental">将为 {{ analysisScope.incremental }} 张新增或结构已变化的表提取关键词，在 {{ analysisScope.selected }} 张已选表内召回。原有关系保留。</p><p v-else>将使用最近一次保存的表结构，重新分析“{{analysisConfirmation?.name}}”的关联关系，可能需要几分钟并消耗模型额度。</p><p>分析期间可取消；原有已生效关系保持可用，完整分析成功后才更新结果。</p><t-alert v-if="pageError" theme="error" :message="pageError" /></t-dialog>
+    <t-dialog :visible="!!analysisConfirmation" header="确认使用 AI 构建关联关系" :confirm-btn="{content:'确认分析',loading:modelingAction==='analyze'}" :cancel-btn="{disabled:!!modelingAction}" :close-btn="!modelingAction" :close-on-overlay-click="!modelingAction" :close-on-esc-keydown="!modelingAction" @confirm="confirmAnalysis" @cancel="analysisConfirmation=null" @close="analysisConfirmation=null"><p v-if="analysisScope?.incremental">将为 {{ analysisScope.incremental }} 张新增或结构已变化的表提取关键词，在 {{ analysisScope.selected }} 张已选表内召回。原有关系保留。</p><p v-else-if="analysisScope">将使用最近保存的表结构，分析 {{ analysisScope.selected }} / {{ analysisScope.total }} 张表。</p><p v-else>将使用最近一次保存的表结构分析关联关系。</p><p>分析期间可取消。已确认的关系会发布，未完成范围的原生效关系会保留。</p><t-alert v-if="pageError" theme="error" :message="pageError" /></t-dialog>
     <t-dialog :visible="!!disablingSourceRelation" header="停用关联关系" :confirm-btn="{content:'确认停用',theme:'danger',loading:relationBusy}" @confirm="decideSourceRelation('disable')" @close="disablingSourceRelation=null">停用后不再进入正式本体，后续重新分析也不会恢复为已生效或待审核；可以在“已停用”中重新启用。</t-dialog>
-    <t-dialog v-model:visible="showDrivers" header="管理员 JDBC 驱动" :footer="false" width="720px"><div class="driver-dialog management-controls"><div v-for="driver in drivers" :key="driver.id" class="driver-row"><strong>{{ driver.name }} {{ driver.version }}</strong><span>{{ driver.enabled?'已启用':'未启用' }}</span><t-button v-if="!driver.builtin" size="small" variant="text" @click="editDriver(driver)">编辑</t-button><t-button v-if="!driver.builtin" size="small" variant="text" @click="toggleDriver(driver)">{{ driver.enabled?'停用':'启用' }}</t-button></div><label v-if="!editingDriverId">驱动 JAR<input type="file" accept=".jar" multiple @change="driverFiles=Array.from(($event.target as HTMLInputElement).files||[])" /></label><label>驱动配置 JSON<t-textarea v-model="driverConfig" :autosize="{minRows:8,maxRows:16}" /></label><div class="header-actions"><t-button v-if="editingDriverId" variant="text" @click="editingDriverId=''">取消编辑</t-button><t-button @click="installDriver">{{ editingDriverId?'保存适配':'上传驱动包' }}</t-button></div></div></t-dialog>
   </div>
   <RelationshipProgressDrawer v-if="progressTarget" :visible="true" v-bind="progressTarget" @update:visible="visible=>{if(!visible)progressTarget=undefined}" />
+
 </template>
 
 <style scoped>
-.datasource-page{max-width:1480px}.header-actions,.form-actions{display:flex;flex-wrap:wrap;gap:10px;justify-content:flex-end}.workspace{display:grid;grid-template-columns:300px minmax(0,1fr);min-height:680px;border-top:1px solid var(--semora-line);overflow:hidden}.source-sidebar{background:#f7f9fc;border-right:1px solid var(--semora-line);padding:14px 12px}.source-search{padding:2px 2px 14px}.source-item{width:100%;display:grid;grid-template-columns:38px minmax(0,1fr) 10px;align-items:center;gap:11px;padding:13px 12px;border:0;border-radius:6px;background:transparent;text-align:left;cursor:pointer;margin-bottom:6px}.source-item:hover{background:#fff}.source-item.active{background:#e5effb;color:var(--management-blue)}.source-copy strong,.source-copy small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.source-copy small{font-size:12px;color:var(--semora-muted);margin-top:3px}.connection-dot{width:8px;height:8px;border-radius:50%;background:#aeb9c7}.connection-dot.healthy{background:#0eb86b}.connection-dot.unsafe{background:#e34d59}.source-form-panel{padding:30px 34px}.form-heading{display:flex;justify-content:space-between;align-items:flex-start;padding-bottom:22px;border-bottom:1px solid var(--semora-line)}.form-heading h2{margin:0;font-size:22px;color:var(--semora-ink)}.modeling-status{margin:22px 0;padding:16px 18px;border-radius:11px;background:#f3f7fc}.modeling-status>div{display:flex;justify-content:space-between;margin-bottom:9px}.modeling-status .t-button{margin-top:12px}.modeling-status small{display:block;margin-top:8px;color:var(--semora-muted)}.error-text{color:#c9353f!important}.form-section{padding:25px 0}.section-title h3{margin:0;color:#173b68}.section-title p{margin:6px 0 20px;color:var(--semora-muted)}.form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 20px}.form-grid label,.driver-dialog label{display:flex;flex-direction:column;gap:8px;font-weight:600;color:#243c5a}.span-2{grid-column:1/-1}.advanced{margin-top:20px}.advanced summary{cursor:pointer;color:#526b88}.advanced-grid{margin-top:18px}.connection-result{display:flex;align-items:center;gap:10px;padding:13px 16px;border-radius:9px;background:#f5f7fa}.connection-result.success{color:#087b49;background:#ecfbf4}.connection-result.error{color:#b4232d;background:#fff0f1}.connection-result.testing{color:#315b8d;background:#f0f5fb}.result-dot{width:9px;height:9px;border-radius:50%;background:currentColor}.blank-state,.empty-list{text-align:center;color:var(--semora-muted);padding:55px 20px}.blank-state h3{color:#173b68}.drawer-body,.schema-detail,.relation-editor{padding:4px 8px 20px}.drawer-toolbar{display:flex;gap:10px;margin-bottom:18px}.drawer-toolbar .t-input,.drawer-toolbar .t-select{max-width:420px}.data-table{border:1px solid var(--semora-line);border-radius:10px;overflow:hidden;margin-bottom:18px}.table-row{display:grid;grid-template-columns:2fr .7fr 1.5fr .5fr 110px;gap:12px;align-items:center;min-height:58px;padding:9px 14px;border-top:1px solid var(--semora-line)}.table-row:first-child{border-top:0}.table-head{min-height:42px;background:#f5f7fa;font-weight:600;color:#526b88}.table-row small{display:block;color:var(--semora-muted);margin-top:3px}.schema-title{padding:16px 0}.schema-title h3{margin:0}.schema-title p{color:var(--semora-muted)}.column-table{border:1px solid var(--semora-line);border-radius:10px;overflow:hidden}.column-head,.column-line{display:grid;grid-template-columns:1.2fr 1fr .5fr 1.8fr;gap:12px;padding:11px 14px;border-top:1px solid var(--semora-line)}.column-head{border-top:0;background:#f5f7fa;font-weight:600}.constraint-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:18px}.constraint-grid article{border:1px solid var(--semora-line);border-radius:10px;padding:14px}.constraint-grid h4{margin:0 0 8px}.constraint-grid pre{max-height:180px;overflow:auto;white-space:pre-wrap;color:#526b88}.relation-list{display:flex;flex-direction:column;gap:10px;margin:14px 0 18px}.relation-reason{margin:12px 0 0;color:var(--semora-muted);font-size:13px;line-height:1.6;overflow-wrap:anywhere}.relation-expression{display:grid;grid-template-columns:1fr 60px 1fr;gap:14px;align-items:center}.relation-expression>span{min-width:0}.relation-expression strong,.relation-expression code{display:block;overflow-wrap:anywhere}.relation-expression code{margin-top:6px;color:#526b88}.relation-expression>b{text-align:center;color:#173b68}.relation-meta{display:flex;gap:8px;align-items:center;margin-top:14px;padding-top:12px;border-top:1px solid var(--semora-line);color:var(--semora-muted)}.relation-actions{margin-left:auto}.pair-editor{margin-top:24px}.pair-head{display:flex;justify-content:space-between;align-items:center}.pair-row{display:grid;grid-template-columns:1fr 28px 1fr 70px;gap:10px;align-items:center;margin-bottom:10px}.relation-editor .form-actions{margin-top:24px}.driver-dialog{display:flex;flex-direction:column;gap:16px}.driver-row{display:flex;justify-content:space-between;padding:10px;border-bottom:1px solid var(--semora-line)}
-@media(max-width:760px){.source-sidebar{border-right:0;border-bottom:1px solid var(--semora-line);overflow:auto}.form-grid,.constraint-grid{grid-template-columns:1fr}.span-2{grid-column:auto}.source-form-panel{padding:22px}.table-row{grid-template-columns:1.5fr .7fr .5fr 90px}.table-row>span:nth-child(3){display:none}}
-.datasource-page{max-width:none;width:100%;display:flex;flex-direction:column}.datasource-page>.page-header{flex-shrink:0}.workspace{flex:1;min-height:0;grid-template-columns:280px minmax(0,1fr)}.source-sidebar{overflow:auto}.source-form-panel{min-width:0;padding:24px;overflow:auto}.form-heading{padding-bottom:18px}.source-subtitle{margin:6px 0 0;font-size:13px;color:var(--semora-muted)}.source-overview{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(250px,1fr);gap:28px;align-items:start}.detail-panel{border-top:1px solid var(--semora-line);padding:18px 0 0;min-width:0}.detail-panel-heading{display:flex;justify-content:space-between;gap:12px;align-items:center}.detail-panel-heading h3{font-size:16px;margin:0;color:var(--semora-ink)}.panel-caption{font-size:12px;line-height:1.7;color:var(--semora-muted);margin:12px 0 18px}.source-name-row{display:flex;gap:12px;align-items:end;margin-top:20px}.source-name-row label{flex:1;min-width:0;display:flex;flex-direction:column;gap:8px;font-size:13px}.connection-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px 20px;margin:24px 0}.connection-facts div{min-width:0}.connection-facts dt{font-size:12px;color:var(--semora-muted);margin-bottom:7px}.connection-facts dd{font-size:14px;margin:0;overflow-wrap:anywhere;line-height:1.6}.task-panel .modeling-status{margin:20px 0;padding:16px;background:var(--semora-page)}.task-facts{display:grid;gap:12px;margin:20px 0}.task-facts>div{display:flex;justify-content:space-between;align-items:baseline;gap:16px;font-size:12px}.task-facts span{color:var(--semora-muted)}.task-facts strong{font-weight:500;text-align:right;overflow-wrap:anywhere}.task-actions{display:flex;gap:10px;flex-wrap:wrap;padding-top:18px;border-top:1px solid var(--semora-line)}.task-hint{margin:16px 0 0}.connection-panel .connection-result{margin-top:20px;font-size:12px}.advanced{font-size:13px}.advanced .connection-facts{margin-bottom:0}@media(min-width:1700px){.connection-facts{grid-template-columns:repeat(3,minmax(0,1fr))}}@media(max-width:600px){.connection-facts{grid-template-columns:1fr}.source-name-row{align-items:stretch;flex-direction:column}}
-.source-title { display: flex; align-items: center; gap: 12px; min-width: 0; overflow-wrap: anywhere; }
-.form-heading { gap: 14px; }
-.source-list-empty { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 22px 6px; color: var(--semora-muted); font-size: 13px; }
-/* Keep the navigator aligned with the detail header and use one vertical divider. */
-.workspace { border: 0; grid-template-columns: 248px minmax(0, 1fr); }
-.source-sidebar { padding: 0 16px 16px 0; background: transparent; }
-.source-search { padding: 0 0 14px; }
-.source-item { grid-template-columns: 36px minmax(0, 1fr) 8px; gap: 12px; min-height: 64px; padding: 8px 10px; margin-bottom: 3px; }
-.source-item:hover { background: #f3f7fb; }
-.source-item.active { background: #e7f0fc; }
-.source-copy strong { font-size: 14px; }
-.source-form-panel { padding: 0 0 20px 30px; }
-.form-heading { align-items: center; padding: 0; border: 0; flex-wrap: wrap; }
-.source-title-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.source-title .database-icon { --database-icon-size: 44px; }
-.resource-links { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.form-heading { margin-bottom: 22px; }
-.rename-source { margin-top: 14px; }
-.rename-source .source-name-row { margin-top: 10px; }
-.resource-links .t-icon { color: var(--management-blue); }
-.source-overview { gap: 28px; }
-.detail-panel { padding-top: 18px; }
-.detail-panel-heading h3 { font-size: 17px; }
-.panel-caption, .connection-facts dt, .task-facts > div { font-size: 13px; }
-.connection-panel > .connection-facts { margin: 16px 0; gap: 0 20px; }
-.connection-panel > .connection-facts > div { padding: 9px 0; border-bottom: 1px solid var(--semora-line); }
-.connection-panel > .connection-facts dt { margin-bottom: 3px; }
-.source-name-row :deep(.t-button) { min-height: 36px; }
-.relation-list { gap: 0; }
-.task-state { display: grid; gap: 6px; margin-top: 13px; color: var(--semora-muted); font-size: 13px; }
-.task-stop, .task-phase { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
-.task-phase { justify-content: space-between; color: var(--semora-ink); }
-.task-state p { margin: 0; overflow-wrap: anywhere; }
-.task-facts { gap: 8px; margin: 14px 0; }
-.task-facts dt { color: var(--semora-muted); }
-.task-facts dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
-.task-actions { padding-top: 12px; }
-.analysis-scope-summary,.scope-toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin:12px 0; }
-.analysis-scope-summary span,.scope-toolbar span { color:var(--semora-muted); }
-.analysis-scope-summary strong { font-weight:600; }
-.scope-toolbar+.drawer-toolbar { margin-top:14px; }
-.scan-outcome { margin: 10px 0 0; color: #137047; font-size: 13px; overflow-wrap: anywhere; }
-@media (max-width: 1060px) { .source-overview { grid-template-columns: 1fr; } }
+.source-directory, .task-panel {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+.source-directory { min-height: 282px; }
+.catalog-heading, .card-heading, .card-meta, .card-footer, .relation-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.catalog-heading { flex-wrap: wrap; margin: 0 0 14px; }
+.catalog-heading :deep(.t-input__wrap) { max-width: 290px; flex: 1 1 170px; }
+.directory-label { margin: 0; font-size: 15px; font-weight: 600; }
+.directory-label span { margin-left: 8px; font-size: 14px; color: var(--semora-muted); font-weight: 500; }
+.source-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  align-content: start;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 18px;
+  padding-block: 3px 12px;
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #bdcce1 transparent;
+}
+.source-grid .directory-empty { grid-column: 1 / -1; }
+.source-card {
+  position: relative;
+  border-radius: 14px;
+  background: white;
+  border: 1px solid var(--semora-line);
+  box-shadow: 0 2px 4px #142b4b08;
+  transition: box-shadow .18s, border-color .18s;
+}
+.source-card:hover, .source-card:focus-within {
+  border-color: #a6befb;
+  box-shadow: 0 4px 14px #19427c10;
+}
+.source-item {
+  display: block;
+  width: 100%;
+  padding: 19px 20px 0;
+  border: 0;
+  border-radius: inherit;
+  outline-offset: -3px;
+  background: none;
+  color: inherit;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+.card-heading.has-actions { padding-right: 36px; }
+.card-more {
+  position: absolute;
+  top: 25px;
+  right: 12px;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #526580;
+  font-size: 21px;
+  cursor: pointer;
+}
+.card-more:hover, .card-more[aria-expanded=true] {
+  background: #eef4ff;
+  color: var(--semora-green);
+}
+.card-actions button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 9px 14px;
+  border: 0;
+  border-radius: 5px;
+  color: var(--semora-ink);
+  background: transparent;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.card-actions button:hover { background: #f1f6ff; }
+.card-actions button.remove { color: #c9353f; }
+.card-actions button.remove:hover { background: #fff1f0; }
+.card-actions .t-icon { font-size: 16px; }
+.rename-source label { display: grid; gap: 8px; color: var(--semora-ink); }
+.rename-source .form-actions { margin-top: 26px; }
+.source-item:hover .entry-name { color: var(--semora-green); }
+.engine {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 11px;
+  background: #ebf2ff;
+  --database-icon-size: 25px;
+}
+.entry-name {
+  display: block;
+  margin: 14px 0 4px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 620;
+}
+.card-meta { line-height: 21px; font-size: 13px; color: var(--semora-muted); }
+.card-meta > span:first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card-meta > span + span { flex: none; font-size: 12px; font-variant-numeric: tabular-nums; }
+.card-footer {
+  min-height: 46px;
+  border-top: 1px solid #e9eef6;
+  margin-top: 18px;
+  font-size: 13px;
+  color: #566d8b;
+}
+.entry-analysis.working { margin-left: auto; padding-right: 68px; }
+.entry-analysis.working::before {
+  display: inline-block;
+  content: '';
+  width: 7px;
+  height: 7px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.quick-progress {
+  position: absolute;
+  bottom: 6px;
+  right: 12px;
+  height: 34px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: white;
+  color: var(--semora-green);
+  font-size: 13px;
+  cursor: pointer;
+}
+.quick-progress:hover { background: #f1f6ff; }
+.task-panel { position: relative; overflow: auto; }
+.task-state {
+  display: flex;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: #f5f8fd;
+  font-size: 13px;
+  line-height: 22px;
+  color: #496282;
+  overflow-wrap: anywhere;
+}
+.task-phase > svg { color: var(--semora-green); font-size: 17px; }
+.task-phase strong { font-weight: 600; }
+.task-phase .t-tag { min-height: 20px; }
+.task-state > .t-button { min-height: 32px; font-size: 13px; }
+.scan-info, .scope-line { color: var(--semora-muted); font-size: 13px; overflow-wrap: anywhere; }
+.compact-time { display: block; margin-top: 2px; font-size: 12px; }
+.relations-workspace { flex: 1; min-height: 160px; overflow: auto; padding: 18px 22px; }
+.relation-tools, .scope-line, .tool-actions, .form-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.form-actions { justify-content: flex-end; }
+.relation-tools { margin-bottom: 12px; }
+.relations-workspace :deep(.t-pagination) { flex-wrap: wrap; gap: 8px; }
+.scope-line strong { color: var(--semora-ink); }
+.connection-facts { overflow-wrap: anywhere; margin-bottom: 16px; border-radius: 9px; }
+.connection-facts {
+  background: #f7f9fd;
+  border-bottom: 1px solid var(--semora-line);
+  padding: 18px 20px;
+}
+.connection-facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0,1fr));
+  gap: 16px 24px;
+  margin: 0;
+  font-size: 14px;
+  line-height: 22px;
+}
+.connection-facts dt { color: var(--semora-muted); font-size: 13px; }
+.connection-facts dd { margin: 4px 0 0; }
+.connection-result {
+  display: flex; align-items: center; gap: 9px; padding: 11px 12px;
+  margin: 0 0 12px; border-radius: 8px; font-size: 13px; line-height: 1.65;
+}
+.connection-result strong { font-weight: 550; }
+.connection-result.success { color: #087b49; background: #ecfaf3; }
+.connection-result.error { color: #b4232d; background: #fff0f1; }
+.connection-result.testing { color: #315b8d; background: #f0f5fb; }
+.result-dot { background: currentColor; width: 7px; height: 7px; border-radius: 50%; }
+.task-info { flex: 1; min-width: 0; }
+.task-phase { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 12px; min-height: 32px; }
+.task-phase .t-tag { border-radius: 5px; }
+.task-phase .t-button { margin-left: auto; font-size: 13px; }
+.task-state p { margin: 4px 0 0; color: var(--semora-muted); }
+.scan-outcome.success { color: #087859; }
+.scan-activity {
+  width: 100%;
+  height: 3px;
+  position: absolute;
+  inset: 0 0 auto;
+  border-radius: 3px;
+  overflow: hidden;
+  background: #e5edff;
+}
+.scan-activity::after {
+  content: '';
+  display: block;
+  height: 100%;
+  width: 38%;
+  border-radius: inherit;
+  background: var(--semora-green);
+  animation: scan-sweep 1.3s ease-in-out infinite;
+}
+@keyframes scan-sweep {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(264%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .scan-activity::after { animation: none; width: 100%; opacity: .45; }
+}
+.task-state .error-text, .error-text { color: #c9353f; }
+.form-grid, .constraint-grid { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 18px 20px; }
+.form-grid label { display: flex; flex-direction: column; gap: 8px; font-weight: 600; color: #243c5a; }
+.drawer-body, .schema-detail, .relation-editor { padding: 4px 8px 20px; overflow-wrap: anywhere; }
+.scope-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.scope-toolbar { margin: 12px 0; }
+.scope-toolbar > span { color: var(--semora-muted); }
+.column-table { border: 1px solid var(--semora-line); border-radius: 10px; overflow: hidden; margin-bottom: 18px; }
+.column-head, .column-line { display: grid; gap: 12px; align-items: center; border-top: 1px solid var(--semora-line); }
+.column-head, .column-line { grid-template-columns: 1.2fr 1fr .5fr 1.8fr; padding: 11px 14px; }
+.column-head { border-top: 0; min-height: 42px; background: #f5f7fb; font-weight: 600; color: #526b88; }
+.schema-title { padding: 16px 0; }
+.schema-title h3 { margin: 0; }
+.schema-title p { color: var(--semora-muted); }
+.constraint-grid { gap: 12px; margin-top: 18px; }
+.constraint-grid article { border: 1px solid var(--semora-line); border-radius: 10px; padding: 14px; }
+.constraint-grid h4 { margin: 0 0 8px; }
+.constraint-grid pre { max-height: 180px; overflow: auto; white-space: pre-wrap; color: #526b88; }
+.relation-list { display: flex; flex-direction: column; margin: 14px 0 18px; }
+.empty-list { text-align: center; color: var(--semora-muted); padding: 55px 20px; }
+.pair-row { display: grid; grid-template-columns: minmax(0,1fr) 22px minmax(0,1fr) 66px; gap: 10px; align-items: center; margin-bottom: 10px; }
+.relation-editor .form-actions { margin-top: 24px; }
 @media (max-width: 760px) {
-  .workspace { grid-template-columns: 1fr; min-height: 0; overflow: visible; }
-  .source-sidebar { padding-right: 0; max-height: 215px; }
-  .source-form-panel { padding: 20px 0 0; overflow: visible; }
-  .datasource-page { display: block; }
+  .form-grid, .constraint-grid { grid-template-columns: minmax(0,1fr); }
+  .drawer-body, .schema-detail, .relation-editor { padding-inline: 0; }
+  .column-line, .column-head { gap: 6px; padding-inline: 7px; font-size: 12px; }
+}
+@container directory (min-width: 1350px) {
+  .source-grid { grid-template-columns: repeat(4,minmax(0,1fr)); }
+}
+@container directory (max-width: 925px) {
+  .source-grid { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; }
+}
+@container directory (max-width: 650px) {
+  .source-item { padding: 15px 14px 0; }
+  .card-more { top: 21px; right: 6px; }
+  .task-state { padding: 8px 12px; }
+  .task-phase { gap: 5px 8px; }
+  .relations-workspace { padding: 12px; }
+}
+@container directory (max-width: 560px) {
+  .source-grid { grid-template-columns: minmax(0,1fr); }
+  .catalog-heading :deep(.t-input__wrap) { max-width: none; }
 }
 </style>

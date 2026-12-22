@@ -182,14 +182,13 @@ def entity_references(tables, profiles):
 def deduplicate_query_edges(candidates):
     """Same complete join in reverse is one traversable edge, not two joins."""
     seen = {}
-    from .relationship_normalization import join_signature
-    ordered = sorted(candidates, key=lambda c: (c["evidence_grade"] not in {"foreign_key", "manual"},
-                                                c.get("cardinality") != "N:1", c["id"]))
+    from .relationship_normalization import candidate_priority, join_signature
+    ordered = sorted(candidates, key=candidate_priority)
     for c in ordered:
         if c["status"] != "accepted":
             continue
         key = join_signature(c)
-        if key in seen and c["evidence_grade"] not in {"foreign_key", "manual"}:
+        if key in seen and c["id"] != seen[key]:
             c["status"] = "rejected"
             c["evidence"].append({"kind": "automatic_exclusion", "code": "duplicate_direction",
                                    "canonical_candidate_id": seen[key], "reason": "完整连接条件重复，可沿同一关系双向遍历"})

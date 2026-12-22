@@ -1,43 +1,47 @@
 # Semora
 
-**A self-hosted natural-language analytics workbench for relational data.**
+**可自托管的自然语言问数工作台，面向关系型数据库。**
 
-English · [简体中文](README.zh-CN.md) · [Quickstart](#quickstart) · [Demo](docs/DEMO.md) · [Query workflow](#natural-language-queries) · [Contact](#contact)
+[快速启动](#快速启动) · [界面演示](docs/DEMO.md) · [查询流程](#自然语言查询) · [联系作者](#联系作者)
 
-Ask Semora a business question. It uses the tables, fields, and relationships in a business domain to interpret the request, asks for clarification when needed, and runs read-only SQL. The workbench shows the results, the SQL, and an execution record.
+把业务问题交给 Semora，它会结合业务域中的表、字段和关联理解需求，必要时请用户确认口径，再生成并执行只读 SQL。用户可以查看结果、执行的 SQL 和查询记录。
 
-## Features
+## 核心能力
 
-- **Turn database schema into a business model.** Scan tables, columns, keys, and comments, then run relationship analysis on demand. Review proposed joins, including composite keys, cardinality, and join conditions, before using them in reusable business domains.
-- **Resolve business ambiguity before it becomes a SQL error.** Interpret requests against the domain model and, when connected, WeKnora business knowledge. If choices such as date range, grouping, or metric definition would change the answer, Semora asks the user to clarify and continues with the confirmed scope.
-- **Validate SQL before hitting the database.** Check table references and SQL structure against the selected domain, compile for the target dialect, and run an `EXPLAIN` preflight where supported. Read-only execution is bounded by configurable timeouts and result limits.
-- **Query across data sources in a single request.** Execute steps against their respective sources, pass intermediate keys between steps, and use DuckDB to join or aggregate the intermediate results within the query.
-- **Trace the answer back to the query.** Inspect the interpreted requirements, returned rows, SQL, and execution record in the workbench. See which step failed when a query cannot finish.
+- **从数据库结构构建可复用的业务本体。** 扫描表、字段、键和注释，按需发起关联分析。候选关联可查看字段映射、复合键、基数和关联条件，经验证后纳入业务域，供后续查询复用。
+- **从 Excel 导入数据字典。** 在数据源中导入多工作表的 `.xlsx` 或 `.xls`，由模型定位编码和含义，程序保留原文。支持查看、编辑、删除和手动新增字典项，表名和字段名可留空。
+- **在知识中心管理文档。** 可查看文档解析状态、知识页面和知识图谱，在绑定业务域前测试检索效果。文档格式和 Wiki 能力取决于所连接的知识服务。
+- **确认影响结果的口径。** 结合业务域本体和可选的 WeKnora 知识库理解术语。如果时间范围、分组方式或指标定义会改变结果，Semora 会先向用户澄清，再按确认后的口径继续。
+- **让生成的 SQL 经过校验再执行。** 按当前业务域检查表引用和 SQL 结构，转换成目标数据库方言，并在支持的数据库上执行 `EXPLAIN` 预检。查询以只读方式执行，超时和返回限额可配置。
+- **一个问题可以跨多个数据源。** 按计划在对应的数据源执行查询，将中间键值传给后续步骤，并在单次查询内用 DuckDB 完成结果关联或聚合。
+- **结果有据可查。** 工作台展示理解后的需求、返回结果、SQL 和执行记录。查询失败时可以查看失败步骤及原因。
 
-## System architecture
+## 系统架构
 
 ```mermaid
 flowchart TD
-    U["Business users"] --> W["Query Workbench and admin console"]
-    W -->|HTTP / SSE| A["API · Clarification and query orchestration"]
-    A --> O["Ontology Core · Business domains and relationships"]
-    A --> E["SQL Executor · Metadata scanning and read-only queries"]
-    A --> M["Model provider"]
-    A -.-> K["Optional WeKnora knowledge base"]
-    E --> D[("Business data sources · Native protocols and JDBC")]
-    A --> Q["DuckDB · In-query compute"]
-    A --> P[("Platform state · Metadata and query history")]
+    U["业务用户"] --> W["查询工作台与管理界面"]
+    W -->|HTTP / SSE| A["API · 需求澄清与查询编排"]
+    A --> O["本体服务 · 业务域和关联"]
+    A --> E["SQL 执行器 · 元数据扫描和只读查询"]
+    A --> M["模型服务"]
+    A -.-> K["可选的 WeKnora 知识库"]
+    E --> D[("业务数据源 · 原生协议和 JDBC")]
+    A --> Q["DuckDB · 查询内计算"]
+    A --> P[("平台状态 · 元数据和查询历史")]
     O --> P
-    A --> R[("Relationship analysis recovery volume")]
+    A --> R[("关联分析恢复卷")]
 ```
 
-The web console uses Vue 3, TypeScript, and TDesign. FastAPI and LangGraph orchestrate queries, with SQLGlot for validation and dialect conversion. The Go ontology service manages business domains, and a Python executor with a Java JDBC worker accesses databases. Platform state stores metadata, query history, and workflow checkpoints. Relationship analysis recovery files have their own volume.
+Web 使用 Vue 3、TypeScript 和 TDesign。API 使用 FastAPI 与 LangGraph 编排流程，SQLGlot 负责 SQL 校验和方言转换。Go 本体服务管理业务域，Python 执行器与 Java JDBC Worker 负责访问业务库。平台状态存储保存元数据、查询历史和流程检查点，关联分析的恢复文件另存于独立卷。
 
-## Quickstart
+## 快速启动
 
-### 1. Start Semora
+### 1. 启动服务
 
-Requires Docker Engine or Docker Desktop with Docker Compose v2.
+需要 Docker Engine 或 Docker Desktop，以及 Docker Compose v2。以下步骤适用于本地体验，默认关闭认证。请在隔离网络中运行，部署到共享环境前请配置认证、访问范围并更换示例凭据。
+
+默认安装可独立问数。需要同时安装知识服务时，先看[知识中心部署说明](deploy/knowledge/README.md)，选择一种安装方式。
 
 ```sh
 git clone https://github.com/aikernix/semora-community.git
@@ -46,109 +50,117 @@ cp .env.example .env
 docker compose -f docker-compose.yml -f deploy/compose.mvp.yml up -d --build web
 ```
 
-Open the [workbench](http://127.0.0.1:5173) and configure an OpenAI-compatible model under **System Settings** (系统设置). Compose runs the database migrations automatically. [API docs](http://127.0.0.1:8000/docs) · [Health check](http://127.0.0.1:8000/healthz)
+打开 [Web 工作台](http://127.0.0.1:5173)，在「模型与设置」配置兼容 OpenAI 接口的模型。Compose 会自动执行数据库迁移。[API 文档](http://127.0.0.1:8000/docs) · [健康检查](http://127.0.0.1:8000/healthz)
 
-### 2. Load and bind the demo data
+### 2. 导入并绑定示例数据
 
-Load synthetic orders into a separate schema in the local PostgreSQL container.
+以下命令把合成订单写入本地 PostgreSQL 的独立 Schema。
 
 ```sh
 docker compose -f docker-compose.yml -f deploy/compose.mvp.yml exec -T postgres \
   psql -v ON_ERROR_STOP=1 -U semora -d semora_business < examples/sales_demo.sql
 ```
 
-Add a PostgreSQL data source. These credentials are for the default local Compose stack.
+在「数据源」添加 PostgreSQL。以下账号仅用于默认本地 Compose 环境。
 
-| Field | Value |
+| 字段 | 示例值 |
 | --- | --- |
-| Name | Sales Demo |
-| Host and port | `postgres:5432` |
-| Database | `semora_business` |
-| Username and password | Both `semora_reader` |
-| Schema under advanced settings | `semora_sales_demo` |
+| 名称 | Sales Demo |
+| 数据库地址和端口 | `postgres:5432` |
+| 数据库名 | `semora_business` |
+| 用户名和密码 | 均为 `semora_reader` |
+| Schema（高级连接配置） | `semora_sales_demo` |
 
-Test the connection, create the source, and wait for schema scanning to finish. Click **Reanalyze Relationships** (重新分析关联关系). In **Ontology Studio** (本体工作室), create a business domain named **Sales Analytics** with ID `sales_demo` and bind **Sales Demo**.
+测试连接后创建数据源。表结构扫描完成后，在「关联关系」中点击「AI构建关联关系」。随后在「业务域」创建业务域「销售分析」，标识填写 `sales_demo`，绑定 **Sales Demo**。
 
-### 3. Ask a question
+### 3. 提交问题
 
-Select **Sales Analytics** in the query workbench. Start a new query, name it **October sales by channel**, and enter:
+在查询工作台选择「销售分析」，新建查询，名称填写「十月渠道成交额」，需求填写：
 
-> For completed orders in October 2026, show total paid amount in CNY and order count by sales channel, sorted by paid amount descending.
+> 按渠道汇总 2026 年 10 月已完成订单的成交金额（元）和订单数，按成交金额降序排列。
 
-Expected results are **Online: 218.00 CNY, 2 orders**, **Retail: 149.00 CNY, 1 order**, and **Partner: 75.00 CNY, 1 order**. The cancelled order and the November order are excluded. Open **Execution Record** to inspect the SQL.
+预期结果为 **Online 218.00 元／2 单、Retail 149.00 元／1 单、Partner 75.00 元／1 单**。取消订单和 11 月订单不会计入。页面展示结果，可打开「执行记录」查看 SQL。
 
-## Workflows
+### 4. 补充业务资料（可选）
 
-### Schema scanning and relationship analysis
+- **字段编码**　进入「数据源」，打开对应连接的「数据字典」，导入 Excel。例如同一行填写字段名 `status` 和枚举说明 `1=已启用，0=已停用`。导入报告列出异常位置。仅有业务名称的字典项可保存，补全字段名后更便于按字段检索。
+- **指标与口径**　在「知识中心」上传资料并测试检索，然后进入「业务域」绑定知识库。已有 WeKnora 服务可以通过「连接配置」填写服务地址和 API Key。
+
+使用外部模型时，问数和导入可能将问题、字段说明、样本值和文档片段发给模型服务。请确认数据使用范围并按需脱敏。
+
+## 工作流程
+
+### 表结构扫描与关联分析
 
 ```mermaid
 flowchart LR
-    A["Add a data source"] --> B["Scan table metadata"]
-    B --> C["Start relationship analysis"]
-    C --> D{"Validate candidate relationships"}
-    D -->|Verified| E["Publish to the ontology"]
-    D -->|Insufficient evidence| F["Keep pending"]
-    D -->|Disproved| G["Exclude"]
+    A["添加数据源"] --> B["扫描表结构"]
+    B --> C["手动启动关联分析"]
+    C --> D{"校验候选关联"}
+    D -->|通过| E["写入生效本体"]
+    D -->|证据不足| F["待确认"]
+    D -->|不成立| G["排除"]
 ```
 
-### Natural-language queries
+### 自然语言查询
 
-Semora gathers the material needed to answer a question, clarifies the business meaning when needed, and validates the SQL before read-only execution.
+Semora 优先在可用上下文内加载当前业务域的结构和关联，结合字典原文、可用样本和知识证据生成 SQL，再独立复核。资料较多时按需选择和分批处理。业务口径有歧义时可以补充答复，每次查询最多澄清三轮。
+
+临时补齐的关联只用于当前查询。无法确认关联时会保留需求，补齐配置后可回到原任务继续。
 
 ```mermaid
 %%{init: {"flowchart": {"wrappingWidth": 230, "nodeSpacing": 25, "rankSpacing": 35}}}%%
 flowchart TD
-    question["Submit a business question"] --> context["Gather context as needed<br/>Search knowledge and find ontology objects and relationships"]
-    context --> interpret["Interpret the request and outline the query"]
-    interpret --> decision{"Are the request and evidence sufficient?"}
-    decision -->|Need more context| context
-    decision -->|Business ambiguity| clarify["Show a clarification card"]
-    clarify --> respond["User selects an option or adds details"]
-    respond --> interpret
-    decision -->|Configuration gap| gap["Keep the request and show<br/>the missing configuration"]
-    decision -->|Ready| author["Generate a query plan<br/>and target-dialect SQL"]
-    author --> review["Check business intent<br/>for complex queries"]
-    review --> validate["Validate SQL structure,<br/>references and scope"]
-    validate --> explain["Run EXPLAIN where supported"]
-    explain -->|Passed| execute["Run the read-only plan<br/>Pass results across sources as needed"]
-    execute --> result["Return results and optional summary<br/>Keep SQL and execution records"]
-    validate -->|Repairable error| repair["Repair the SQL using the error details<br/>Up to three repairs"]
-    explain -->|Repairable error| repair
-    execute -->|Repairable error| repair
+    question["提交业务问题"] --> context["准备业务域结构、字段证据和相关知识"]
+    context --> decision{"资料能否支持查询？"}
+    decision -->|缺少必要关联| gap["尝试临时补齐或提示补充配置"]
+    gap -->|补齐后| context
+    decision -->|可生成| author["结合原始问题和已确认口径生成 SQL"]
+    author --> review["复核查询口径与 SQL"]
+    review -->|存在业务歧义| clarify["展示澄清卡片"]
+    clarify --> respond["用户选择或补充口径"]
+    respond --> context
+    review --> validate["校验 SQL 结构、引用和执行范围"]
+    validate --> explain["在支持的数据源上做 EXPLAIN 预检"]
+    explain -->|校验通过| execute["按计划执行只读查询<br/>按需在数据源间传递中间结果"]
+    execute --> result["返回结果，按需生成结果说明<br/>保留 SQL 和执行记录"]
+    validate -->|可修复错误| repair["根据错误详情定向修复 SQL<br/>最多修复三次"]
+    explain -->|可修复错误| repair
+    execute -->|可修复错误| repair
     repair --> validate
 
     classDef user fill:#fff4d2,stroke:#bf8b34,color:#382707
     classDef agent fill:#f2eaff,stroke:#8956bd,color:#342344
     classDef system fill:#e9f2ff,stroke:#5d86ba,color:#163453
     class question,respond user
-    class interpret,author,review,repair agent
+    class author,review,repair agent
     class context,decision,clarify,gap,validate,explain,execute,result system
 ```
 
-## Database connectivity
+## 数据库接入
 
-| Connection path | Included connectors |
+| 接入方式 | 已提供的适配 |
 | --- | --- |
-| Native PostgreSQL protocol | PostgreSQL |
-| Native MySQL protocol | MySQL, GoldenDB |
-| Bundled JDBC drivers | Oracle, SQL Server, OceanBase, Vastbase |
-| Custom JDBC | Administrator-supplied drivers |
+| 原生 PostgreSQL 协议 | PostgreSQL |
+| 原生 MySQL 协议 | MySQL、GoldenDB |
+| 内置 JDBC 驱动 | Oracle、SQL Server、OceanBase、Vastbase |
+| 自定义 JDBC | 管理员提供的驱动 |
 
-Driver availability and validated query support vary by target database. SQL Server is bundled in the executor and is currently hidden in the create-source dialog. For custom JDBC, query execution requires a supported dialect and a verified read-only strategy.
+驱动可用性与查询能力以目标数据库验证为准。SQL Server 驱动随执行器分发，目前未在新增数据源下拉列表中展示。自定义 JDBC 需要受支持的方言和经过验证的只读策略，才能执行查询。
 
-## Source layout
+## 源码目录
 
-| Path | What to find there |
+| 路径 | 内容 |
 | --- | --- |
-| [`apps/web`](apps/web) | Web interface and browser tests |
-| [`services/api`](services/api) | API, query workflow, metadata modeling, and SQL compilation |
-| [`services/agent`](services/agent) | Agent runtime and model integration |
-| [`services/ontology`](services/ontology) | Ontology service |
-| [`services/executor`](services/executor) | Native adapters and JDBC worker |
-| [`packages/contracts`](packages/contracts) | Shared request, workflow, and SQL plan models |
-| [`deploy`](deploy) | Compose overlays and database migrations |
+| [`apps/web`](apps/web) | 前端和浏览器测试 |
+| [`services/api`](services/api) | API、查询流程、元数据建模与 SQL 编译 |
+| [`services/agent`](services/agent) | 智能体运行时和模型集成 |
+| [`services/ontology`](services/ontology) | 本体服务 |
+| [`services/executor`](services/executor) | 原生数据库适配和 JDBC Worker |
+| [`packages/contracts`](packages/contracts) | 公共请求、流程状态和 SQL 计划模型 |
+| [`deploy`](deploy) | Compose 配置和数据库迁移 |
 
-## Development checks
+## 开发验证
 
 ```sh
 python -m pip install -r services/api/requirements.txt -r services/executor/requirements.txt pytest
@@ -160,18 +172,18 @@ npm run build
 npm run test:e2e
 ```
 
-Browser tests use the local console by default. Set `SEMORA_WEB_URL` to select a running test instance.
+浏览器测试默认连接本地控制台，可用 `SEMORA_WEB_URL` 指定运行中的测试实例。
 
-## Contact
+## 联系作者
 
-Scan the QR code in WeChat to add the author.
+使用微信扫描下方二维码，即可添加作者。
 
-<img src="docs/images/author-wechat.jpg" alt="Author’s WeChat QR code" width="280" />
+<img src="docs/images/author-wechat.jpg" alt="作者微信二维码" width="280" />
 
-## License
+## 许可证
 
-Semora’s project code is available under the [PolyForm Noncommercial License 1.0.0](LICENSE). You may study, run locally, and modify it for purposes permitted by the license. Commercial use outside those permissions requires separate authorization from the rights holder.
+Semora 项目源码按 [PolyForm Noncommercial License 1.0.0](LICENSE) 提供。你可以在许可范围内学习、本地运行和修改。超出该许可范围的商业使用须另行取得权利人授权。
 
-Pull requests are welcome under the [Contributor License Agreement](CLA.md). See the [contribution guide](CONTRIBUTING.md) for how to accept it.
+欢迎提交 PR。请阅读[贡献者许可协议](CLA.md)，并按[贡献指南](CONTRIBUTING.md)在 PR 中确认同意。
 
-Versions previously released under the [MIT License](https://github.com/aikernix/semora-community/blob/73e877603ca1eb6cb7cfda5403ccb770ceff4eb4/LICENSE) remain available under their original terms. See the [copyright notice](NOTICE), [third-party notices](THIRD_PARTY_NOTICES.md), and [name and logo policy](TRADEMARKS.md) for details.
+此前按 [MIT 许可证](https://github.com/aikernix/semora-community/blob/73e877603ca1eb6cb7cfda5403ccb770ceff4eb4/LICENSE) 发布的版本仍适用原许可。另见[版权声明](NOTICE)、[第三方声明](THIRD_PARTY_NOTICES.md)和[品牌声明](TRADEMARKS.md)。

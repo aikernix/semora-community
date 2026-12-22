@@ -46,8 +46,8 @@ def test_thousand_tables_exactly_fifty_reads_and_zero_repeated_model_calls(tmp_p
 def test_raw_field_inputs_have_no_aliases_or_model_semantics():
     values = cards(2)
     for card in values.values():
-        assert [c['name'] for c in card['columns']] == ['id']
-        assert set(card['columns'][0]) == {'name', 'type', 'comment'}
+        assert [c['name'] for c in card['columns']] == ['id', 'date']
+        assert all(set(column) == {'name', 'type', 'comment'} for column in card['columns'])
 
 
 def test_checkpoint_cleanup_only_removes_old_terminal_jobs(tmp_path):

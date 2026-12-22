@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter, defaultdict
-from .relationship_rules import MIN_REFERENCE_COVERAGE
+from .relationship_profile import proof_path
 
 from .relationship_context import field_references
 
@@ -158,10 +158,9 @@ def finalize_relationships(candidates, *, cross_source=False):
                                            "reason": "已按物理结构、字段用途或完整关联路径核验为无关或冗余连接" if excluded in {"lineage_only", "shared_entity_path", "non_relationship_field"} else independent.get("reason")})
             candidate["evidence"].append({"kind": "confirmation", "decision": "rejected", "reasons": [excluded]})
             continue
-        from .relationship_profile import support
-        facts = support(profile, cross_source)
-        data_path = facts['high_coverage']
-        reasons = []
+        mapping = next((e for e in reversed(evidence) if e.get("kind") == "mapping_check"), {})
+        proof = proof_path(profile, mapping, review)
+        reasons = list(mapping.get("conflicts", ()))
         if review.get("query_outcome") not in (None, "usable") or independent.get("query_outcome") not in (None, "usable"):
             reasons.append("query_use_not_confirmed")
         join_contract = next((e for e in reversed(evidence) if e.get("kind") == "join_contract"), None)
@@ -173,15 +172,21 @@ def finalize_relationships(candidates, *, cross_source=False):
             reasons.append('identifier_domain_conflict')
         if any(e.get('relationship_kind') in {'unknown', 'shared_entity', 'lineage'} for e in (review, independent)):
             reasons.append('direct_reference_unverified')
-        # Model opinions, comments and partial-scope explanations cannot bypass
-        # the coverage gate. Uniqueness determines cardinality, not approval.
+        # Validate the complete mapping, including any newly added predicates.
         if not profile:
             reasons.append("value_verification_missing")
         elif join_contract and join_contract.get("guards") and profile.get("guards_applied") != join_contract["guards"]:
             reasons.append("join_predicates_unverified")
-        elif not data_path:
-            reasons.append("insufficient_value_coverage")
-        if candidate.get("cardinality") == "unknown":
+        elif not proof and not mapping.get("conflicts"):
+            reasons.append("competing_targets" if mapping.get("competing") else "reference_evidence_insufficient")
+        elif proof and proof != "verified_values":
+            if not join_contract or not join_contract.get("valid"):
+                reasons.append("mapping_unverified")
+            if (independent.get("relationship_kind") != review.get("relationship_kind")
+                    or independent.get("query_outcome") != "usable"):
+                reasons.append("reference_role_disputed")
+        if candidate.get("cardinality") == "unknown" or (
+                mapping and candidate.get("cardinality") not in {"1:1", "N:1", "1:N", "N:N"}):
             reasons.append("cardinality_unverified")
         if not review.get("supported"):
             reasons.append("semantic_evidence_insufficient")
@@ -202,8 +207,7 @@ def finalize_relationships(candidates, *, cross_source=False):
         candidate["evidence"] = [e for e in evidence if e.get("kind") != "confirmation"]
         candidate["evidence"].append({"kind": "confirmation", "reasons": reasons,
                                       "data_quality": "not_applicable" if not profile else "sampled",
-                                      "proof_path": "verified_values" if data_path and not reasons else "insufficient",
-                                      "required_coverage": MIN_REFERENCE_COVERAGE,
+                                      "proof_path": proof if not reasons else "insufficient",
                                       "decision": candidate["status"]})
 
 

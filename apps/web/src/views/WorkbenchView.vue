@@ -1,16 +1,54 @@
+<script lang="ts">
+// Per-tab navigation state. No query text is written to browser storage.
+const workspace = {
+  domain: '',
+  selected: new Map<string, string>(),
+  drafts: new Map<string, { title: string; objective: string }>(),
+}
+</script>
+
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api, type QueryRun, type QuerySession } from '../api'
-import { AddIcon, DeleteIcon } from 'tdesign-icons-vue-next'
+import { AddIcon, CloseIcon, DeleteIcon, HistoryIcon, LayersIcon, SearchIcon } from 'tdesign-icons-vue-next'
+import QueryComposer from '../components/query/QueryComposer.vue'
 import QueryTaskDetail from '../components/query/QueryTaskDetail.vue'
 import { useRunConnection } from '../composables/useRunConnection'
 
 const sessions = ref<QuerySession[]>([])
-const domains = ref<any[]>([])
-const queryableDomains = computed(() => domains.value.filter(domain => domain.status !== 'unconfigured'))
+interface DomainSummary {
+  domain: string
+  name: string
+  status: string
+}
+const domains = ref<DomainSummary[]>([])
+const selectableDomains = computed(() => {
+  const withHistory = new Set(sessions.value.map(session => session.domain))
+  // Only the authorized domain list can supply options. Historical runs cannot add a domain.
+  const online = domains.value
+  return [
+    ...online.filter(domain => domain.status !== 'unconfigured'),
+    ...online.filter(domain => domain.status === 'unconfigured' && withHistory.has(domain.domain)),
+  ]
+})
 const activeSession = ref('')
-const selectedDomain = ref('')
+const selectedDomain = ref(workspace.domain)
+const activeDomainConfig = computed(() => selectableDomains.value.find(domain => domain.domain === selectedDomain.value))
+const historyOnly = computed(() => activeDomainConfig.value?.status === 'unconfigured')
+const canSubmit = computed(() => modelConfigured.value && !historyOnly.value)
 const requirementForm = reactive({ title: '', objective: '', time_range: '', scope: '', output: '' })
+const recentQuestions = computed(() => {
+  const questions = new Set<string>()
+  for (const session of sessions.value) {
+    if (session.domain !== selectedDomain.value || session.latest_status !== 'completed') continue
+    const text = session.requirement_form?.objective?.trim()
+    if (text && text.length <= 1500) questions.add(text)
+    if (questions.size === 3) break
+  }
+  return [...questions]
+})
+const historyOpen = ref(false)
+const readingSession = ref(false)
 const modelConfigured = ref(false)
 const initializing = ref(true)
 const pageError = ref('')
@@ -59,7 +97,12 @@ function resetAlignmentAnswers() {
 async function loadSessions() {
   const version = ++sessionListVersion
   const { data } = await api.get<QuerySession[]>('/sessions')
-  if (version === sessionListVersion) sessions.value = data
+  if (version !== sessionListVersion) return
+  if (activeSession.value && !data.some(item => item.id === activeSession.value)) {
+    clearAccess()
+    return
+  }
+  sessions.value = data
 }
 function openDeleteSession(session: QuerySession) {
   deletionError.value = ''
@@ -75,27 +118,99 @@ async function deleteSession() {
     sessionListVersion += 1
     sessions.value = sessions.value.filter(item => item.id !== session.id)
     deletingSession.value = null
-    if (activeSession.value === session.id) createSession()
+    if (!activeDomainConfig.value) {
+      selectedDomain.value = selectableDomains.value[0]?.domain || ''
+      await restoreSelection()
+    } else if (activeSession.value === session.id) {
+      resetSelection()
+      restoreDraft()
+    }
+    workspace.drafts.delete(draftKey(session.domain, session.id))
   } catch (error: any) {
     deletionError.value = error.response?.data?.detail || '删除查询失败，请稍后重试。'
   } finally {
     deleting.value = false
   }
 }
+function draftKey(domain: string, session = '') { return JSON.stringify([domain, session]) }
+function rememberSelection() {
+  const domain = selectedDomain.value
+  if (!domain || initializing.value) return
+  workspace.domain = domain
+  workspace.selected.set(domain, activeSession.value)
+  if (run.value || readingSession.value || activeSessionInfo.value?.run_count) return
+  const { title, objective } = requirementForm
+  const key = draftKey(domain, activeSession.value)
+  if (title || objective) workspace.drafts.set(key, { title, objective })
+  else workspace.drafts.delete(key)
+}
+function clearAccess() {
+  resetSelection()
+  sessionListVersion++
+  deletingSession.value = null
+  sessions.value = []
+  domains.value = []
+  selectedDomain.value = ''
+  workspace.domain = ''
+  workspace.drafts.clear()
+  workspace.selected.clear()
+  pageError.value = '当前查询已不可访问，请刷新页面获取最新权限。'
+}
+
+// Reuse business requests. No interval or permission-only polling.
+const interceptor = api.interceptors.response.use(undefined, error => {
+  if ([403, 404].includes(error.response?.status) &&
+      /^\/(domains|sessions|runs|executions)(\/|$)/.test(error.config?.url || '')) clearAccess()
+  return Promise.reject(error)
+})
+onBeforeUnmount(() => {
+  api.interceptors.response.eject(interceptor)
+  rememberSelection()
+})
+function restoreDraft() {
+  const draft = workspace.drafts.get(draftKey(selectedDomain.value, activeSession.value))
+  if (draft) Object.assign(requirementForm, draft)
+}
+async function restoreSelection() {
+  const domain = selectedDomain.value
+  const saved = workspace.selected.get(domain)
+  const available = sessions.value.filter(item => item.domain === domain)
+  const session = saved === '' && !historyOnly.value ? undefined : (available.find(item => item.id === saved) ?? available[0])
+  if (session) {
+    await selectSession(session, false)
+    if (selectedDomain.value !== domain || activeSession.value !== session.id) return
+    const index = filteredSessions.value.findIndex(item => item.id === activeSession.value)
+    if (index >= 0) sessionPage.value = Math.floor(index / sessionPageSize) + 1
+  } else {
+    resetSelection()
+    restoreDraft()
+  }
+}
 async function switchDomain(value: unknown) {
-  if (typeof value !== 'string' || !queryableDomains.value.some(domain => domain.domain === value)) return
+  if (typeof value !== 'string' || value === selectedDomain.value || !selectableDomains.value.some(domain => domain.domain === value)) return
+  rememberSelection()
   selectedDomain.value = value
   sessionStatus.value = 'all'
   sessionSearch.value = ''
-  createSession()
-  const latest = sessions.value.find(item => item.domain === value)
-  if (latest) await selectSession(latest)
+  historyOpen.value = false
+  await restoreSelection()
 }
 function sessionDate(value: string) {
   const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? '' : date.toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
+  if (Number.isNaN(date.getTime())) return ''
+  return date.toLocaleString('zh-CN', {
+    year: date.getFullYear() === new Date().getFullYear() ? undefined : 'numeric',
+    month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+  })
 }
 function createSession() {
+  rememberSelection()
+  resetSelection()
+  restoreDraft()
+  historyOpen.value = false
+}
+function resetSelection() {
+  readingSession.value = false
   selectionVersion += 1
   stopStream()
   resetAlignmentAnswers()
@@ -106,15 +221,15 @@ function createSession() {
   Object.assign(requirementForm, { title: '', objective: '', time_range: '', scope: '', output: '' })
 }
 async function submitRequirement() {
-  if (!requirementForm.title.trim() || !requirementForm.objective.trim() || !modelConfigured.value || loading.value) return
+  if (!requirementForm.title.trim() || !requirementForm.objective.trim() || !canSubmit.value || loading.value) return
   if (!selectedDomain.value) { pageError.value = '请先选择业务域'; return }
   const version = selectionVersion
-  const form = { ...requirementForm }
+  const form = { ...requirementForm, title: requirementForm.title.trim() }
   const domain = selectedDomain.value
   pageError.value = ''
   loading.value = true
   try {
-    const body = { title: form.title.trim(), domain, requirement_form: form }
+    const body = { title: form.title, domain, requirement_form: form }
     const current = sessions.value.find(item => item.id === activeSession.value)
     let sessionId = current?.id || ''
     if (current && !current.run_count && current.domain === domain) {
@@ -123,6 +238,7 @@ async function submitRequirement() {
       sessionId = (await api.post('/sessions', body)).data.id
     }
     if (version !== selectionVersion) return
+    workspace.drafts.delete(draftKey(domain, activeSession.value))
     activeSession.value = sessionId
     await loadSessions()
     if (version !== selectionVersion) return
@@ -132,26 +248,37 @@ async function submitRequirement() {
     if (version === selectionVersion) pageError.value = error?.response?.data?.detail || '需求提交失败'
   } finally { if (version === selectionVersion) loading.value = false }
 }
-async function selectSession(session: QuerySession) {
+async function selectSession(session: QuerySession, remember = true) {
   if (session.domain !== selectedDomain.value) return
-  createSession()
+  if (remember) rememberSelection()
+  historyOpen.value = false
+  resetSelection()
+  readingSession.value = true
   const version = selectionVersion
   activeSession.value = session.id
-  Object.assign(requirementForm, session.requirement_form || {})
+  Object.assign(requirementForm, Object.fromEntries(Object.keys(requirementForm)
+    .map(key=>[key,session.requirement_form?.[key] || ''])))
   try {
     const { data } = await api.get<QueryRun[]>(`/sessions/${session.id}/runs`, { params: { limit: 1 } })
     if (version !== selectionVersion) return
     run.value = data[0] || null
+    readingSession.value = false
+    if (!run.value) restoreDraft()
     if (run.value && !['clarifying', 'completed', 'failed', 'awaiting_approval'].includes(run.value.status)) {
       loading.value = true
       await connectRun(run.value.id)
     }
   } catch { if (version === selectionVersion) pageError.value = '暂时无法加载查询，请重新打开这条记录。' }
-  finally { if (version === selectionVersion) loading.value = false }
+  finally {
+    if (version === selectionVersion) {
+      loading.value = false
+      readingSession.value = false
+    }
+  }
 }
 async function submitRequest(text: string, mode: 'new' | 'continue' = 'new') {
   const value = text.trim()
-  if (!value || loading.value) return
+  if (!value || loading.value || historyOnly.value) return
   const version = selectionVersion
   const sessionId = activeSession.value
   pageError.value = ''
@@ -172,9 +299,10 @@ async function retryCurrent() {
   if (run.value) await submitRequest('继续', 'continue')
 }
 async function confirmAlignment() {
-  if (!run.value || loading.value) return
+  if (!run.value || loading.value || historyOnly.value) return
   const version = selectionVersion
   const current = run.value
+  pageError.value = ''
   loading.value = true
   try {
     const { data } = await api.post<QueryRun>(`/runs/${current.id}/alignment`, { answers: { ...alignmentAnswers.value }, draft_version: current.requirement_draft?.version })
@@ -187,8 +315,16 @@ async function confirmAlignment() {
     if (version !== selectionVersion) return
     pageError.value = error?.response?.data?.detail || '补充分析连接中断，请查看任务最新状态'
     try {
-      const { data } = await api.get<QueryRun>(`/runs/${current.id}`)
-      if (version === selectionVersion) run.value = data
+      const { data } = await api.get<QueryRun[]>(`/sessions/${current.session_id}/runs`, { params: { limit: 1 } })
+      if (version !== selectionVersion || !data.length) return
+      const latest = data[0]
+      if (latest.id !== current.id || latest.requirement_draft?.version !== current.requirement_draft?.version) {
+        resetAlignmentAnswers()
+      }
+      run.value = latest
+      if (!['clarifying', 'completed', 'failed', 'awaiting_approval'].includes(latest.status)) {
+        await connectRun(latest.id)
+      }
     } catch { /* Keep the last known run. */ }
   } finally { if (version === selectionVersion) loading.value = false }
 }
@@ -211,12 +347,11 @@ onMounted(async () => {
       api.get('/model/status').then(({ data }) => { modelConfigured.value = data.configured }),
     ])
     if (version !== selectionVersion) return
-    if (!queryableDomains.value.some(item => item.domain === selectedDomain.value)) {
-      selectedDomain.value = queryableDomains.value[0]?.domain || ''
+    if (!activeDomainConfig.value) {
+      selectedDomain.value = selectableDomains.value[0]?.domain || ''
     }
     initializing.value = false
-    const current = sessions.value.find(item => item.domain === selectedDomain.value)
-    if (current) await selectSession(current)
+    await restoreSelection()
   } catch {
     if (version === selectionVersion) pageError.value = '工作台暂未能加载，请刷新页面重试。'
   } finally { initializing.value = false }
@@ -224,21 +359,41 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="workbench">
-    <aside class="session-list">
-      <div class="session-head"><strong>查询工作台</strong></div>
+  <div class="workbench" @keydown.esc="historyOpen = false">
+    <div v-if="historyOpen" class="history-overlay" @click="historyOpen = false"></div>
+    <aside id="query-history" class="session-list" :class="{ open: historyOpen }">
+      <div class="session-head">
+        <strong>查询工作台</strong>
+        <button class="mobile-control" aria-label="关闭查询记录" @click="historyOpen = false"><CloseIcon /></button>
+      </div>
       <div class="domain-context">
         <span class="domain-caption">当前业务域</span>
-        <t-select v-model="selectedDomain" class="domain-picker" :placeholder="!initializing && !queryableDomains.length ? '暂无已绑定数据源的业务域' : '选择业务域'" @change="switchDomain">
-          <t-option v-for="domain in queryableDomains" :key="domain.domain" :value="domain.domain" :label="domain.name" />
+        <t-select :value="selectedDomain" filterable class="domain-picker" :title="activeDomainConfig?.name"
+                  :disabled="initializing || !selectableDomains.length"
+                  :placeholder="!initializing && !selectableDomains.length ? '暂无可用业务域' : '选择业务域'" @change="switchDomain">
+          <template #prefixIcon><LayersIcon /></template>
+          <t-option v-for="domain in selectableDomains" :key="domain.domain" :value="domain.domain" :label="domain.name" />
         </t-select>
       </div>
-      <button class="new-query" :disabled="!selectedDomain" @click="createSession"><AddIcon /><span>新建查询</span></button>
-      <div class="session-group"><span>查询记录 · {{ filteredSessions.length }}</span><select v-model="sessionStatus" aria-label="筛选任务状态"><option value="all">全部状态</option><option value="processing">进行中</option><option value="clarifying">待确认</option><option value="completed">已完成</option><option value="failed">未完成</option></select></div>
-      <div class="session-search"><t-input v-model="sessionSearch" clearable aria-label="按查询名称搜索" placeholder="搜索查询名称" /></div>
-      <div class="session-records">
+      <button class="new-query" :disabled="initializing || !selectedDomain || historyOnly" @click="createSession"><AddIcon /><span>新建查询</span></button>
+      <div class="session-group">
+        <span>查询记录 <em>{{ filteredSessions.length }}</em></span>
+        <select v-model="sessionStatus" aria-label="筛选任务状态">
+          <option value="all">全部状态</option>
+          <option value="processing">进行中</option>
+          <option value="clarifying">待确认</option>
+          <option value="completed">已完成</option>
+          <option value="failed">未完成</option>
+        </select>
+      </div>
+      <div class="session-search">
+        <t-input v-model="sessionSearch" clearable aria-label="按查询名称搜索" placeholder="搜索查询名称">
+          <template #prefix-icon><SearchIcon /></template>
+        </t-input>
+      </div>
+      <div class="session-records" :key="sessionPage + selectedDomain">
         <div v-for="session in visibleSessions" :key="session.id" class="session-row">
-          <button class="session-item" :class="{ active: activeSession === session.id }" :title="session.title" @click="selectSession(session)">
+          <button class="session-item" :aria-current="activeSession === session.id ? 'true' : undefined" :class="{ active: activeSession === session.id }" :title="session.title" @click="selectSession(session)">
             <span>{{ session.title }}</span><small><time :datetime="session.created_at">{{ sessionDate(session.created_at) }}</time><span class="session-status" :class="statusGroup(session.latest_status)">{{ statusLabel(session) }}</span></small>
           </button>
           <button type="button" class="session-delete" :aria-label="`删除查询 ${session.title}`"
@@ -246,8 +401,11 @@ onMounted(async () => {
                   :disabled="statusGroup(session.latest_status) === 'processing'" @click="openDeleteSession(session)"><DeleteIcon /></button>
         </div>
         <div v-if="!filteredSessions.length && !initializing" class="session-empty">
-          <strong>{{ sessionSearch.trim() ? '没有匹配的查询' : sessionStatus !== 'all' ? '暂无该状态的查询' : '还没有查询记录' }}</strong>
-          <p>{{ sessionSearch.trim() ? '试试其他名称关键词。' : sessionStatus !== 'all' ? '可切换状态查看其他查询。' : '点击“新建查询”，开始这个业务域的第一次查询。' }}</p>
+          <strong>{{ sessionSearch.trim() ? '没有匹配的查询' : sessionStatus !== 'all' ? '暂无该状态的查询' : '当前业务域暂无可见记录' }}</strong>
+          <p v-if="sessionSearch.trim()">试试其他名称关键词。</p>
+          <p v-else-if="sessionStatus !== 'all'">可切换状态查看其他查询。</p>
+          <p v-else-if="selectableDomains.length > 1">可切换业务域查看历史，或新建查询。</p>
+          <p v-else>仅显示当前有权查看的本人查询。</p>
         </div>
       </div>
       <div v-if="sessionPages > 1" class="session-pagination" aria-label="查询记录分页">
@@ -255,7 +413,6 @@ onMounted(async () => {
         <span aria-live="polite">{{ sessionPage }} / {{ sessionPages }}</span>
         <t-button size="small" variant="text" :disabled="sessionPage === sessionPages" @click="sessionPage++">下一页</t-button>
       </div>
-      <div class="session-tip"><span class="context-indicator"></span><span>仅显示当前业务域的查询</span></div>
     </aside>
 
     <t-dialog :visible="!!deletingSession" header="删除查询"
@@ -268,128 +425,141 @@ onMounted(async () => {
     </t-dialog>
 
     <section class="query-space">
-      <QueryTaskDetail v-if="run" :run="run" :title="activeSessionInfo?.title || '本次查询'" :domain-name="activeDomainName" :original-request="activeSessionInfo?.requirement_form?.objective" :loading="loading" :connection="connectionState" :last-signal="lastSignal" v-model:answers="alignmentAnswers" @confirm="confirmAlignment" @retry="retryCurrent" @cancel="cancelRun"/>
-      <div v-else-if="initializing" class="workbench-loading" role="status">正在加载工作台…</div>
-      <div v-else class="welcome-scroll">
-        <header class="welcome-header"><span>{{ activeDomainName || '查询工作台' }}</span><strong>新建查询</strong></header>
-        <div class="query-composer">
-          <div class="composer-eyebrow">SEMORA · 业务查询</div><h1>您想了解什么？</h1><p class="composer-intro">描述您的业务问题，必要时我们会向您确认关键口径。</p>
-          <t-alert v-if="!modelConfigured" theme="warning" title="请先配置模型"><template #message>配置完成后即可开始查询。<router-link to="/settings#model">前往配置</router-link></template></t-alert>
-          <form class="requirement-form" @submit.prevent="submitRequirement">
-            <label class="title-label">查询名称 <span class="required-mark">*</span><input v-model="requirementForm.title" required maxlength="100" placeholder="为本次查询取一个便于查找的名称" /></label>
-            <label class="objective-label">查询需求 <span class="required-mark">*</span><textarea v-model="requirementForm.objective" required maxlength="1500" rows="7" placeholder="请说明您想了解什么。建议写清时间范围、涉及的数据范围，以及希望查看的明细或汇总结果；不确定的地方可以直接说明，我们会协助您确认。" /></label>
-            <div class="composer-footer"><span>本次查询将归属 {{ activeDomainName || '所选业务域' }}</span><t-button type="submit" theme="primary" :loading="loading" :disabled="!modelConfigured || !selectedDomain || !requirementForm.title.trim() || !requirementForm.objective.trim()">提交需求，开始分析</t-button></div>
-          </form>
-        </div>
+      <div class="mobile-bar">
+        <button class="mobile-control" aria-controls="query-history" :aria-expanded="historyOpen" aria-label="切换业务域和查询记录" @click="historyOpen = true">
+          <HistoryIcon size="18px" /><span>{{ activeDomainName || '业务域和查询记录' }}</span>
+        </button>
+        <button class="mobile-control" :disabled="initializing || !selectedDomain || historyOnly" @click="createSession"><AddIcon />新建查询</button>
       </div>
+      <t-alert v-if="historyOnly" theme="info" message="当前业务域尚未配置，可查看历史查询和结果，暂时无法发起或继续查询。" />
+      <QueryTaskDetail v-if="run" :run="run" :title="activeSessionInfo?.title || '本次查询'" :domain-name="activeDomainName" :original-request="activeSessionInfo?.requirement_form?.objective" :history-only="historyOnly" :loading="loading" :connection="connectionState" :last-signal="lastSignal" v-model:answers="alignmentAnswers" @confirm="confirmAlignment" @retry="retryCurrent" @cancel="cancelRun"/>
+      <div v-else-if="initializing || readingSession" class="workbench-loading" role="status">
+        <t-loading size="small" />{{ initializing ? '正在加载工作台…' : '正在读取查询记录…' }}
+      </div>
+      <QueryComposer v-else-if="!historyOnly" v-model:objective="requirementForm.objective" v-model:title="requirementForm.title"
+                     :domain="activeDomainConfig" :recent="recentQuestions"
+                     :configured="modelConfigured" :loading="loading" @submit="submitRequirement" />
       <div v-if="pageError" class="page-error" role="alert">{{ pageError }}</div>
     </section>
   </div>
 </template>
 
 <style scoped>
-.workbench{display:flex;height:100%;background:var(--semora-card)}
-.session-list{width:280px;flex:none;display:flex;flex-direction:column;background:var(--semora-sidebar);border-right:1px solid var(--semora-line);padding:26px 16px 16px;overflow:hidden}
-.session-head{padding:0 8px 22px;font-size:19px;letter-spacing:-.4px}
-.domain-context{padding:0 4px}
-.domain-caption{display:block;font-size:11px;color:var(--semora-muted);margin:0 0 9px 4px;letter-spacing:.6px}
-.domain-picker :deep(.t-input){height:40px;border-radius:9px;background:var(--semora-card)}
-.new-query{width:100%;height:40px;display:flex;align-items:center;justify-content:center;gap:8px;border:0;border-radius:9px;margin:14px 0 18px;background:var(--semora-green);color:white;font-weight:600;cursor:pointer;transition:background .15s}
-.new-query:hover{background:var(--semora-green-dark)}
-.new-query:disabled{opacity:.45;cursor:not-allowed}
-.session-group{display:flex;align-items:center;justify-content:space-between;margin:22px 10px 10px;font-size:11px;color:var(--semora-muted)}
-.session-records{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:3px;padding:0 2px 12px;scrollbar-width:thin}
-.session-search{margin:0 2px 9px}
-.session-row{display:flex;align-items:center;gap:2px;flex-shrink:0}
-.session-row .session-item{flex:1;min-width:0}
-.session-delete{display:grid;place-items:center;width:28px;height:28px;flex:none;border:0;border-radius:6px;background:transparent;color:var(--semora-muted);cursor:pointer}
-.session-delete:hover:not(:disabled){color:var(--td-error-color);background:var(--semora-green-soft)}
-.session-delete:disabled{opacity:.35;cursor:not-allowed}
-.session-pagination{display:flex;align-items:center;justify-content:space-between;color:var(--semora-muted);font-size:12px;padding:6px 2px}
-.session-item{border:0;background:transparent;text-align:left;color:var(--semora-ink);cursor:pointer;width:100%;flex-shrink:0;padding:12px 11px;border-radius:8px;transition:background .15s}
-.session-item:hover{background:var(--semora-green-soft)}
-.session-item span{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;line-height:1.5;font-weight:500}
-.session-item small{display:block;font-size:11px;margin-top:6px;opacity:.85;color:var(--semora-muted)}
-.session-item.active{background:var(--semora-card);box-shadow:0 1px 4px rgba(0,0,0,.04);color:var(--semora-green-dark)}
-.session-empty{padding:30px 10px;text-align:center;color:var(--semora-muted)}
-.session-empty strong{font-size:12px;font-weight:500}
-.session-empty p{font-size:11px;line-height:1.8;margin:8px 0}
-.session-tip{flex-shrink:0;display:flex;align-items:center;gap:7px;padding:16px 8px 0;font-size:11px;color:var(--semora-muted);border-top:1px solid var(--semora-line)}
-.context-indicator{width:5px;height:5px;border-radius:50%;background:var(--semora-green)}
-.query-space{flex:1;min-width:0;height:100%;display:flex;flex-direction:column}
-.task-detail{flex:1;min-height:0}
-.welcome-scroll{flex:1;min-height:0;overflow:auto}
-.welcome-header{height:84px;border-bottom:1px solid var(--semora-line);padding:22px 34px;display:flex;flex-direction:column;gap:5px}
-.welcome-header span{font-size:11px;color:var(--semora-muted)}
-.welcome-header strong{font-size:15px;font-weight:500}
-.query-composer{max-width:800px;padding:0 34px;margin:60px auto 44px}
-.composer-eyebrow{font-size:11px;font-weight:500;letter-spacing:1.3px;color:var(--semora-green-dark)}
-.query-composer h1{font-size:29px;font-weight:600;letter-spacing:-.6px;margin:12px 0 9px}
-.composer-intro{font-size:13px;line-height:1.8;color:var(--semora-muted);margin:0 0 32px}
-.requirement-form{display:flex;flex-direction:column;gap:21px}
-.requirement-form label{font-size:12px;display:block;color:var(--semora-ink)}
-.objective-label textarea{display:block;width:100%;margin-top:9px;border:1px solid var(--semora-line);border-radius:11px;padding:17px 18px;font-size:15px;line-height:1.9;min-height:170px;resize:vertical;color:var(--semora-ink);background:var(--semora-card);outline:0}
-.objective-label textarea:focus{border-color:var(--semora-green);box-shadow:0 0 0 3px var(--semora-green-soft)}
-.objective-label textarea::placeholder{color:var(--semora-muted);font-size:14px}
-.composer-footer{display:flex;align-items:center;justify-content:space-between;gap:14px}
-.composer-footer>span{font-size:11px;color:var(--semora-muted)}
-.workbench-loading{padding:60px 34px;color:var(--semora-muted);font-size:13px}
-.page-error{padding:12px 26px;background:color-mix(in srgb,#e34d59 9%,var(--semora-card));color:#c24951;font-size:13px;border-top:1px solid var(--semora-line)}
-@media(max-width:1100px){.session-list{width:250px}
-.query-composer{margin-top:40px}
-.composer-footer{align-items:flex-start;flex-direction:column}
+.workbench {
+  display: flex;
+  height: 100%;
+  background: var(--semora-page);
+  position: relative;
 }
-
-.session-list{width:268px;padding:28px 14px 18px;background:var(--semora-sidebar)}
-
-.session-head{font-size:18px;font-weight:600;padding-bottom:25px;letter-spacing:.2px}
-
-.new-query{height:42px;margin-bottom:4px;border-radius:6px}
-
-.session-group{margin:20px 8px 12px;gap:8px}
-
-.session-group select{max-width:106px;border:1px solid var(--semora-line);border-radius:5px;background:var(--semora-card);color:var(--semora-muted);padding:5px 7px;font-size:11px;cursor:pointer}
-
-.session-records{gap:5px;overscroll-behavior:contain}
-
-.session-item{padding:14px 11px;border:1px solid transparent;border-radius:6px}
-
-.session-item.active{border-color:var(--semora-line);box-shadow:0 2px 6px #10233f06}
-
-.session-item small{display:flex;justify-content:space-between;align-items:center;gap:5px;font-size:10px;margin-top:10px}
-
-.session-item small .session-status{display:inline;overflow:visible;font-size:10px;font-weight:400;color:var(--semora-muted);flex-shrink:0}
-
-.session-status::before{content:'';display:inline-block;width:5px;height:5px;border-radius:50%;background:currentColor;margin-right:4px;vertical-align:middle}
-
-.session-item small .processing{color:#416ea8}
-.session-item small .clarifying{color:#a77b30}
-.session-item small .completed{color:#35806b}
-.session-item small .failed{color:#ba616b}
-
-.query-space{background:var(--semora-page)}
-
-.welcome-header{background:var(--semora-card);height:88px;padding:23px 32px}
-
-.query-composer{max-width:820px;margin:44px auto;padding:36px 40px 40px;background:var(--semora-card);border:1px solid var(--semora-line);border-radius:10px;box-shadow:0 8px 32px #10233f03}
-
-.query-composer h1{font-size:26px}
-.composer-intro{margin-bottom:30px}
-
-.title-label input{display:block;width:100%;margin-top:9px;padding:12px 14px;border:1px solid var(--semora-line);border-radius:6px;background:var(--semora-card);color:var(--semora-ink);outline:0}
-
-.title-label input:focus{border-color:var(--semora-green);box-shadow:0 0 0 3px var(--semora-green-soft)}
-
-.required-mark{color:#b56767;font-size:12px;margin-left:3px}
-
-.objective-label textarea{font-size:14px;border-radius:6px;padding:14px;min-height:210px}
-.objective-label textarea::placeholder{font-size:13px;line-height:1.9}
-
-.composer-footer{padding-top:6px}
-.composer-footer .t-button{border-radius:6px}
-
-@media(max-width:1100px){.session-list{width:250px}
-.query-composer{margin:24px;padding:28px}
+.session-list {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  width: clamp(248px, 19vw, 286px);
+  padding: 23px 16px 12px;
+  border-right: 1px solid var(--semora-line);
+  background: white;
 }
-
+.session-head, .session-group, .session-item small, .session-pagination, .mobile-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.session-head { margin: 0 2px 24px; font-size: 20px; }
+.domain-caption { display: block; margin-bottom: 7px; color: #5b6c82; font-size: 12px; }
+.domain-picker :deep(.t-input) { height: 39px; border-color: #dce3ee; }
+.domain-picker :deep(.t-input__prefix) { color: var(--semora-green); }
+.new-query {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  margin: 12px 0 24px;
+  min-height: 39px;
+  border: 0;
+  border-radius: 9px;
+  color: white;
+  background: var(--semora-green);
+  font-size: 14px;
+  font-weight: 550;
+  cursor: pointer;
+  box-shadow: 0 3px 8px #164dc51a;
+  transition: background .18s, box-shadow .18s;
+}
+.new-query:hover { background: var(--td-brand-color-hover); box-shadow: 0 4px 12px #164dc535; }
+.new-query:disabled { opacity: .55; cursor: default; }
+.new-query svg { font-size: 18px; }
+.session-group { font-size: 14px; font-weight: 600; }
+.session-group em { font-size: 12px; font-weight: 450; font-style: normal; color: var(--semora-muted); margin-left: 3px; }
+.session-group select { border: none; cursor: pointer; color: #51657e; background: transparent; padding: 4px 0; font-size: 12px; }
+.session-search { margin: 10px 0; }
+.session-search :deep(.t-input:not(.t-is-focused)) { background: #f4f6fa; border-color: transparent; }
+.session-search :deep(.t-input) { height: 34px; font-size: 13px; }
+.session-records { min-height: 0; flex: 1; overflow-y: auto; margin: 0 -8px; padding: 2px 4px; }
+.session-row { position: relative; margin: 0 0 3px; }
+.session-item {
+  display: block;
+  width: 100%;
+  padding: 12px 11px;
+  text-align: left;
+  background: transparent;
+  color: #30435f;
+  border: none;
+  border-radius: 9px;
+  cursor: pointer;
+  transition: background .15s;
+}
+.session-row:hover .session-item { background: #f5f7fb; }
+.session-row .session-item.active { background: #edf3ff; color: #184ec7; }
+.session-item > span { display: block; font-size: 14px; line-height: 21px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.session-item.active > span { font-weight: 600; }
+.session-item small { gap: 4px; margin-top: 6px; font-size: 12px; color: #6c7c92; line-height: 17px; font-variant-numeric: tabular-nums; }
+.session-status { display: flex; align-items: center; gap: 5px; }
+.session-status::before { content: ''; display: block; width: 6px; height: 6px; border-radius: 50%; background: #aab8cd; }
+.session-status.processing::before { background: var(--semora-green); box-shadow: 0 0 0 3px #1f55d918; }
+.session-status.completed::before { background: #15a681; }
+.session-status.failed::before { background: #e16758; }
+.session-status.clarifying::before { background: #e89725; }
+.session-delete {
+  opacity: 0;
+  position: absolute;
+  top: 8px;
+  right: 6px;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  background: transparent;
+  border: none;
+  color: #b5394a;
+  cursor: pointer;
+  border-radius: 6px;
+}
+.session-delete:hover:not(:disabled) { background: #ffece9; color: #ad2034; }
+.session-delete:disabled { color: #9daec3; cursor: default; }
+.session-row:is(:hover,:focus-within) .session-delete { opacity: 1; }
+.session-row:is(:hover,:focus-within) .session-item > span { padding-right: 27px; }
+.session-empty { padding: 36px 14px; text-align: center; font-size: 13px; color: var(--semora-muted); line-height: 1.7; }
+.session-empty p { margin: 5px 0 0; }
+.session-pagination { border-top: 1px solid var(--semora-line); padding: 10px 0 0; color: var(--semora-muted); font-size: 12px; }
+.query-space { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; }
+.query-space > .task-detail { flex: 1; min-height: 0; }
+.workbench-loading { flex: 1; display: flex; align-items: center; justify-content: center; gap: 10px; color: var(--semora-muted); font-size: 14px; }
+.page-error { flex: none; max-height: 20%; overflow-y: auto; padding: 12px 22px; background: #fff1ef; color: #b33030; font-size: 14px; overflow-wrap: anywhere; }
+.mobile-control, .mobile-bar, .history-overlay { display: none; }
+@media (hover: none) {
+  .session-delete { opacity: 1; }
+  .session-item > span { padding-right: 27px; }
+}
+@media (max-width: 900px) {
+  .history-overlay { display: block; position: absolute; inset: 0; z-index: 8; background: #14243b55; }
+  .session-list { display: none; }
+  .session-list.open { display: flex; position: absolute; inset: 0 auto 0 0; width: min(310px, 92%); z-index: 9; }
+  .mobile-control, .mobile-bar { display: flex; }
+  .mobile-bar { background: white; border-bottom: 1px solid var(--semora-line); padding: 8px; gap: 8px; }
+  .mobile-control { align-items: center; gap: 5px; min-width: 0; color: var(--semora-green); font-size: 13px; background: transparent; border: none; padding: 7px; white-space: nowrap; cursor: pointer; }
+  .mobile-control:last-child { flex-shrink: 0; }
+  .mobile-control span { overflow: hidden; text-overflow: ellipsis; }
+  .mobile-control svg { flex: none; }
+}
 </style>

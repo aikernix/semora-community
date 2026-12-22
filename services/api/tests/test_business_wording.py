@@ -63,7 +63,8 @@ def test_semantic_revision_keeps_business_explanation_separate_from_sql():
     )
     result = apply_coverage_edits(original, revision)
     assert result.summary == "统计所选对象的全部记录。"
-    assert result.steps[0].purpose == revision.edits[0].change_summary
+    assert result.steps[0].purpose == "统计对象"
+    assert result.steps[0].parameters == {}
     assert result.steps[0].sql == "SELECT COUNT(*) AS total FROM items"
     assert result.steps[0].output_columns == ["total"]
     assert result.steps[0].output_labels == {"total": "对象数量"}

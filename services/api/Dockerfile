@@ -2,6 +2,10 @@ FROM python:3.12-slim
 WORKDIR /app
 COPY services/api/requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt
+# Materialize and verify the vocabulary at build time for offline installations.
+ENV TIKTOKEN_CACHE_DIR=/opt/semora/tiktoken
+RUN python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')" \
+    && chmod -R a+rX /opt/semora/tiktoken
 COPY packages/contracts/python /app/packages/contracts/python
 COPY packages/telemetry/python/semora_telemetry /app/semora_telemetry
 COPY services/agent/semora_agent /app/semora_agent
@@ -10,6 +14,7 @@ ENV PYTHONPATH=/app:/app/packages/contracts/python
 ENV RELATIONSHIP_CHECKPOINT_DIR=/var/lib/semora/relationship-checkpoints
 RUN addgroup --system --gid 10001 semora \
     && adduser --system --uid 10001 --ingroup semora --no-create-home semora \
+    && find /app/app -type f -name '*.py' -exec chmod 0644 {} + \
     && mkdir -p /var/lib/semora/relationship-checkpoints \
     && chown -R semora:semora /var/lib/semora
 USER 10001:10001

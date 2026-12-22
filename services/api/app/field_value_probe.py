@@ -42,7 +42,10 @@ async def inspect_values(workflow, run, ontology, packet, object_name, field):
 
     table = obj["table"]
     parts = table.split(".")
-    if len(parts) > 2 or not all(IDENTIFIER.fullmatch(p) for p in [*parts, column]):
+    # The exact column was checked against both the published and scanned fields.
+    # It is quoted as a single identifier below, including embedded spaces and dots.
+    if (len(parts) > 2 or not all(IDENTIFIER.fullmatch(p) for p in parts)
+            or not column.strip() or not column.isprintable()):
         raise ValueError("字段探查需要有效的表和列映射")
     dialect = dialect_for(source_id)
     source = datasource_service.repository.get(source_id)
@@ -56,6 +59,16 @@ async def inspect_values(workflow, run, ontology, packet, object_name, field):
     query = exp.select(value).distinct().from_(table_expr).order_by(value.copy()).limit(VALUE_LIMIT + 1)
     sql = apply_pagination(query, dialect, capabilities.get("pagination_strategy") or "baseline").sql(dialect=dialect)
     readonly_tree(sql, [table], dialect)
+    from .query_scope import require_source, restricted
+    if restricted(run) and not any(
+        item["name"] == object_name and item.get("table") == table
+        and (item.get("dataSourceId") or ontology.get("dataSourceId")) == source_id
+        and any(p.get("name") == field and p.get("column", field) == column
+                for p in item.get("properties", []))
+        for item in ontology.get("objects", [])
+    ):
+        raise PermissionError("字段不属于本次业务域")
+    require_source(run, source_id)
     result = await workflow.execute(sql, {}, [], {
         "data_source_id": source_id, "execution_id": run.id, "query_timeout_seconds": 3,
         "max_result_rows": VALUE_LIMIT, "max_result_mb": 1,

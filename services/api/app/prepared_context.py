@@ -1,9 +1,11 @@
 """Version-bound retrieval of relevant ontology, schema metadata and knowledge."""
 
+import asyncio
 import json
+from . import dictionary_context
 import re
 from copy import deepcopy
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 from semora_agent.prompts import CONTEXT_SELECTION
 from .agent_context import compact_definition
 from .datasources import datasource_service
@@ -12,6 +14,9 @@ from .knowledge_retrieval import retrieve_knowledge
 from .knowledge_passages import knowledge_excerpt as knowledge_excerpt
 from .run_state import binding, digest
 from .ontology_paths import connect_objects
+
+
+MAX_CONTEXT_OBJECTS = 12
 
 
 class ObjectUse(BaseModel):
@@ -209,7 +214,13 @@ def confirmed_fact_context(workflow, run):
 
 
 def authorized_objects(run, ontology):
-    return {o["name"]: o for o in ontology.get("objects", [])}
+    from .query_scope import restricted
+    objects = ontology.get("objects", [])
+    if restricted(run):
+        allowed = set(run.authorization.allowed_data_source_ids or [])
+        if any((o.get("dataSourceId") or ontology.get("dataSourceId")) not in allowed for o in objects):
+            raise PermissionError("本体包含授权范围外的数据源")
+    return {o["name"]: o for o in objects}
 
 
 def context_packet(workflow, run, ontology, names):
@@ -246,7 +257,7 @@ def context_packet(workflow, run, ontology, names):
                         selected.update([r["from"], r["to"]])
         except ValueError:
             gaps.append("部分对象未配置可连通关系；不得猜测关联条件")
-    if len(selected) > 12:
+    if len(selected) > MAX_CONTEXT_OBJECTS:
         raise ValueError("所需关联上下文超过12个对象，请缩小本次查询范围")
     objects = []
     schemas = []
@@ -255,11 +266,10 @@ def context_packet(workflow, run, ontology, names):
         objects.append({"object": compact_definition(obj)})
         source_id = obj.get("dataSourceId") or ontology.get("dataSourceId")
         try:
-            source = datasource_service.repository.get(source_id)
             table = obj.get("table", "")
             def table_id(t):
                 return t.get("id") or ".".join(str(t.get(k)) for k in ("catalog","schema","name") if t.get(k))
-            scanned = source.scan_result.get("tables", [])
+            scanned = datasource_service.repository.get(source_id).scan_result.get("tables", [])
             matches = [t for t in scanned if table_id(t) == table]
             if not matches and "." not in table:
                 matches = [t for t in scanned if (t.get("name") or t.get("table_name")) == table]
@@ -309,6 +319,66 @@ def context_packet(workflow, run, ontology, names):
     }
 
 
+def _relation_recheck(workflow, run, available, default_source):
+    """Recover identities only. Never carry old edges, fields or grants into a retry."""
+    retry = run.continuation or {}
+    if not retry.get("configuration_recheck"):
+        return None, [], False
+    from .query_relation_readiness import pending_gaps
+    from .query_table_scope import scope_table_key
+
+    facts = {f.question_id: f.value for f in run.user_answers}
+    # An older retry may already have drifted to similarly named tables.
+    for key in dict.fromkeys([retry.get("root_run_id"), retry.get("source_run_id")]):
+        previous = workflow.store.runs.get(key)
+        if not previous or previous.session_id != run.session_id or previous.domain != run.domain:
+            continue
+        gaps = pending_gaps(previous, facts)
+        groups = [g.objects for g in gaps if g.kind == "relation" and len(set(g.objects)) >= 2]
+        if not groups:
+            continue
+        packet = (previous.agent_memory.get("prepared_context") or [{}])[-1].get("packet", {})
+        prior = {item["object"]["name"]: item["object"] for item in packet.get("objects", [])}
+        if not set().union(*groups) <= prior.keys() or len(prior) > 8:
+            continue
+        if all(name in available and old.get("table")
+               and scope_table_key(old["table"]) == scope_table_key(available[name]["table"])
+               and old.get("dataSourceId") == (available[name].get("dataSourceId") or default_source)
+               for name, old in prior.items()):
+            return ContextSelection(objects=list(prior)), groups, all(g.kind == "relation" for g in gaps)
+    return None, [], False
+
+
+async def prepare_full_context(workflow, run, question, ontology):
+    """Prepare the full authorized catalog when it fits without a selection round."""
+    names = list(authorized_objects(run, ontology))
+    if not names or len(names) > MAX_CONTEXT_OBJECTS:
+        return None
+    packet = context_packet(workflow, run, ontology, names)
+    if not ready_for_sql(packet):
+        return None
+    packet.update(knowledge=[], field_value_observations=[])
+    if kb_ids := ontology.get("knowledgeBaseIds"):
+        retrieval = await retrieve_knowledge(
+            workflow.model, question, kb_ids, client=knowledge_service,
+            confirmed_answers=run.agent_memory.get("confirmed_fact_context", []), rules_only=True,
+            evidence=run.evidence, discoveries=run.agent_memory.setdefault("knowledge_discovery", []),
+        )
+        packet.update(retrieval.packet)
+    await asyncio.to_thread(dictionary_context.mark, packet, ontology.get("dataSourceId"))
+    saved = {"packet": packet, "supplements": 0}
+    run.agent_memory["prepared_context"] = [saved]
+    return saved
+
+
+def ready_for_sql(packet):
+    schemas = packet.get("schemas", [])
+    return (
+        bool(schemas) and len(schemas) == len(packet["objects"])
+        and not packet.get("gaps") and all(s.get("scanned") for s in schemas)
+    )
+
+
 async def prepare_context(workflow, run, question, ontology, scope, *, knowledge_pages=None):
     key = input_binding(run, ontology, scope)
     saved = (run.agent_memory.get("prepared_context") or [{}])[-1]
@@ -336,7 +406,7 @@ async def prepare_context(workflow, run, question, ontology, scope, *, knowledge
     )
     retrieval = await retrieve_knowledge(
         workflow.model, question, kb_ids, client=knowledge_service,
-        confirmed_answers=facts, evidence=run.evidence,
+        confirmed_answers=facts, evidence=run.evidence, rules_only=True,
         discoveries=run.agent_memory.setdefault("knowledge_discovery", []),
     )
     packet = retrieval.packet
@@ -345,7 +415,8 @@ async def prepare_context(workflow, run, question, ontology, scope, *, knowledge
         "knowledge.prepared",
         run.status,
         {
-            "summary": "已检索本次需求的辅助定义；根据取得的资料选择相关本体",
+            "summary": ("已检索业务口径和指标定义，继续选择相关本体"
+                        if packet.get("knowledge_keywords") else "继续选择相关本体，按筛选字段核对取值"),
             "knowledge_pages": len(packet["knowledge"]),
             "knowledge_bases": len(kb_ids),
         },
@@ -353,48 +424,63 @@ async def prepare_context(workflow, run, question, ontology, scope, *, knowledge
     )
     from .model_context import project_knowledge
 
-    selection = ContextSelection(objects=list(available)) if len(available) <= 1 else None
+    selection, recheck, relation_only = _relation_recheck(workflow, run, available, ontology.get("dataSourceId"))
+    if selection is None and len(available) <= 1:
+        selection = ContextSelection(objects=list(available))
     if selection is None:
-        raw = await workflow.model.complete_json(
-            CONTEXT_SELECTION,
-            json.dumps(
-                {
-                    "request": question,
-                    "confirmed_answers": facts,
-                    "knowledge": project_knowledge({"knowledge": packet["knowledge"]}, run)["knowledge"],
-                    "object_catalog": [
-                        {k: o.get(k) for k in ("name", "label", "description", "primaryKey")}
-                        for o in catalog.values()
-                    ],
-                    "field_candidates": field_candidates(
-                        catalog, question + " " + " ".join(str(f.get("value", "")) for f in facts)
-                    ),
-                    "relation_catalog": {
-                        "columns": ["name", "from", "to"],
-                        "rows": [
-                            [r.get(k) for k in ("name", "from", "to")]
-                            for r in ontology.get("relations", [])
-                            if r.get("from") in catalog and r.get("to") in catalog
+        from semora_agent.knowledge_retry import retry_knowledge_step
+
+        query_text = question + " " + " ".join(str(f.get("value", "")) for f in facts)
+        dictionary_hints = await asyncio.to_thread(dictionary_context.hints, list(catalog.values()), ontology.get("dataSourceId"), query_text)
+        async def select_objects():
+            raw = await workflow.model.complete_json(
+                CONTEXT_SELECTION,
+                json.dumps(
+                    {
+                        "request": question,
+                        "confirmed_answers": facts,
+                        "knowledge": project_knowledge({"knowledge": packet["knowledge"]}, run)["knowledge"],
+                        "object_catalog": [
+                            {k: o.get(k) for k in ("name", "label", "description", "primaryKey")}
+                            for o in catalog.values()
                         ],
+                        "field_candidates": dictionary_hints + field_candidates(
+                            catalog, question + " " + " ".join(str(f.get("value", "")) for f in facts)
+                        ),
+                        "relation_catalog": {
+                            "columns": ["name", "from", "to"],
+                            "rows": [
+                                [r.get(k) for k in ("name", "from", "to")]
+                                for r in ontology.get("relations", [])
+                                if r.get("from") in catalog and r.get("to") in catalog
+                            ],
+                        },
+                        "metrics": [
+                            {k: m.get(k) for k in ("name", "label", "grain")}
+                            for m in ontology.get("metrics", [])
+                        ],
+                        "output_contract": ContextSelection.model_json_schema(),
                     },
-                    "metrics": [
-                        {k: m.get(k) for k in ("name", "label", "grain")}
-                        for m in ontology.get("metrics", [])
-                    ],
-                    "output_contract": ContextSelection.model_json_schema(),
-                },
-                ensure_ascii=False,
-            ),
-        )
-        try:
-            selection = ContextSelection.model_validate(raw)
-        except ValidationError as exc:
-            if ontology.get("queryScopedSources") and any(
-                error["loc"][0:1] == ("object_uses",) and error["loc"][-1] == "object"
-                and error["type"] == "string_too_short" for error in exc.errors()
-            ):
-                raise ValueError("本次需求未能在选表范围内找到可用的表，请核对数据源的关联分析范围。") from None
-            raise
+                    ensure_ascii=False,
+                ),
+            )
+            choice = ContextSelection.model_validate(raw)
+            choice.objects = list(dict.fromkeys([*choice.objects, *(use.object for use in choice.object_uses)]))
+            if not set(choice.objects) <= available.keys():
+                raise ValueError("模型选择了目录范围外的对象")
+            if not choice.objects and catalog:
+                raise ValueError("未选择任何对象")
+            return ContextSelection.model_validate(choice.model_dump())
+
+        selection = await retry_knowledge_step("select_objects", select_objects, model_call=True)
+        if selection is None:
+            # Keep only published, authorized candidates. The analyst must still validate references.
+            matches = field_candidates(catalog, question)
+            names = list(dict.fromkeys([*(row["object"] for row in matches), *catalog]))
+            if not names:
+                raise ValueError("当前范围内没有可用的本体对象")
+            selection = ContextSelection(objects=names[:8])
+            run.delivery_warnings.append("对象选择暂不可用，已根据需求和授权目录准备候选对象。")
     selection.objects = list(
         dict.fromkeys([*selection.objects, *(use.object for use in selection.object_uses)])
     )
@@ -402,7 +488,11 @@ async def prepare_context(workflow, run, question, ontology, scope, *, knowledge
     if not set(selection.objects) <= available.keys():
         raise ValueError("上下文选择包含未发布或未授权对象，已停止准备")
     packet = {**context_packet(workflow, run, ontology, selection.objects), **packet}
+    await asyncio.to_thread(dictionary_context.mark, packet, ontology.get("dataSourceId"))
     saved = {"binding": key, "packet": packet, "supplements": 0}
+    if recheck:
+        saved["recheck_relations"] = recheck
+        saved["relation_only"] = relation_only
     if knowledge_pages is not None:
         knowledge_pages.update(retrieval.pages)
     run.agent_memory["prepared_context"] = [saved]
@@ -436,15 +526,16 @@ def supplement_context(workflow, run, ontology, state, names, purpose, reason, s
             "already_prepared": True,
             "unchanged": True,
             "prepared_context": state["packet"],
-            "message": "所需资料已在prepared_context中；已直接返回原文，不重新检索。业务口径不明确请澄清，不要重复读取。",
+            "message": "所需资料已在prepared_context中，已返回原文。请直接利用已有资料规划，不重复读取。",
         }
     supplement_limit = 8
     if state["supplements"] >= supplement_limit:
         return {
             "available": False,
-            "message": "本次核心上下文补充预算已用完；请交付具体业务澄清或受阻原因，不继续扩展。",
+            "message": "本次核心上下文补充预算已用完，请依据已有资料尽量提交方案，不再扩展。遵循按需澄清规则，仅报告确实阻止查询的配置缺口。",
         }
     packet = context_packet(workflow, run, ontology, existing | set(names))
+    dictionary_context.mark(packet, ontology.get("dataSourceId"))
     state["supplements"] += 1
     packet["knowledge"] = state["packet"].get("knowledge", [])
     state["packet"] = packet
@@ -463,5 +554,5 @@ def supplement_context(workflow, run, ontology, state, names, purpose, reason, s
     return {
         "available": True,
         "prepared_context": packet,
-        "message": "核心资料已补齐。资料足够即提交；业务口径不明确则集中澄清，不扩展可选目标。",
+        "message": "核心资料已补齐。资料足够就直接提交方案，不扩展可选目标。",
     }

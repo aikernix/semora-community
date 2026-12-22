@@ -3,6 +3,7 @@ starlette==1.10.0
 uvicorn[standard]==0.54.0
 pydantic==2.11.4
 httpx==0.28.1
+tiktoken==0.12.0
 sqlglot==26.16.4
 duckdb==1.5.6
 psycopg[binary]==3.2.9
@@ -21,3 +22,7 @@ opentelemetry-instrumentation-psycopg==0.66b2
 
 jsonschema==4.23.0
 wren-core-py==0.8.2; sys_platform == "linux"
+
+openpyxl==3.1.5
+xlrd==2.0.2
+defusedxml==0.7.1

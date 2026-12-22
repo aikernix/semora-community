@@ -12,6 +12,52 @@ from app.relationship_keywords import KeywordDiscovery, KEYWORD_SYSTEM
 from app.relationship_discovery import DiscoveryIncomplete
 from app.relationship_research import decode_decision
 from app.relationship_work import RelationshipWork, keyword_set
+from app.relationship_recall import missing_key_pairs
+
+
+def _unannotated_keys():
+    return build_inputs({'src': {
+        's.log': {'id': 's.log', 'name': 'log', 'columns': [{'name': 'instrument_id'}, {'name': 'site_id'}]},
+        's.instruments': {'id': 's.instruments', 'name': 'instruments', 'columns': [{'name': 'id'}],
+                          'primary_keys': [{'columns': ['id']}]},
+        's.site': {'id': 's.site', 'name': 'site', 'columns': [{'name': 'id'}],
+                   'primary_keys': [{'columns': ['id']}]},
+    }})
+
+
+def test_single_source_structural_gap_reaches_model_once_without_cartesian_product():
+    source = _unannotated_keys()
+    calls = []
+
+    class Model:
+        async def complete_json(self, system, user):
+            request = json.loads(user)
+            calls.append(request)
+            if request['phase'] == 'keywords':
+                return {'keywords': []}
+            assert request['phase'] == 'compare'
+            return {'relations': []}
+
+    engine = KeywordDiscovery(source, Model(), {}, lambda: None)
+    assert asyncio.run(engine.run()) == []
+    assert asyncio.run(engine.discover()) == []
+    assert [p['phase'] for p in calls] == ['keywords', 'compare']
+    assert sorted(sorted(source[key]['name'] for key in pair)
+                  for pair in calls[-1]['comparison_pairs']) == [['instruments', 'log'], ['log', 'site']]
+
+
+def test_single_source_leads_respect_declared_keys_groups_completed_pairs_and_scope():
+    source = _unannotated_keys()
+    keys = {c['name']: key for key, c in source.items()}
+    log, site, instruments = keys['log'], keys['site'], keys['instruments']
+    only_site = tuple(sorted([log, site]))
+    assert missing_key_pairs(source, [], set(), {site}) == [only_site]
+    source[log]['foreign_keys'] = [{'automatic_relation_available': True,
+        'target_table': 's.instruments', 'columns': ['instrument_id'], 'target_columns': ['id']}]
+    assert missing_key_pairs(source, [], set()) == [only_site]
+    assert missing_key_pairs(source, [], {only_site}) == []
+    assert missing_key_pairs(source, [(log, site)], set()) == []
+    assert missing_key_pairs(source, [], set(), {instruments}) == []
 
 
 def cards(n):
@@ -160,7 +206,7 @@ def test_input_includes_nonunique_indexes_without_storage_names():
     assert wire_card(card)['indexes']==[{'columns':['entity_ref','created_at'],'unique':False}]
     assert 'idx_storage' not in json.dumps(wire_card(card))
     assert not unique_key(card,['entity_ref'])
-    assert [f['name'] for f in card['columns']]==['entity_ref']
+    assert [f['name'] for f in card['columns']]==['entity_ref','created_at']
 
 
 def test_comparison_card_merges_unique_indexes_and_filters_foreign_keys():

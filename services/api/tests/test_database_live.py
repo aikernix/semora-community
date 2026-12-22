@@ -20,7 +20,7 @@ def test_isolated_native_database(kind,port,tmp_path,monkeypatch):
     store.save("fixture",store.candidate("fixture","DATASOURCE_FIXTURE_URL",cfg))
     source=executor.DataSourceInput(datasource_id="fixture",secret_ref="DATASOURCE_FIXTURE_URL",type=kind)
     assert executor.test_datasource(source,None)["read_only"]
-    capabilities=executor.validate_datasource_query(source,None)["capabilities"]
+    capabilities=executor.validate_datasource_query(executor.DataSourceValidationInput(**source.model_dump()),None)["capabilities"]
     assert capabilities["sql_baseline"]=="portable-read-v1"
     assert capabilities["cte"]["status"]==("unsupported" if port==23305 else "verified")
     assert capabilities["window_functions"]["status"]==("unsupported" if port==23305 else "verified")

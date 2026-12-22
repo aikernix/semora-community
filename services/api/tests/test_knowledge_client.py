@@ -11,9 +11,13 @@ def test_weknora_retrieval_reads_search_hits_and_returns_traceable_evidence(monk
     from semora_agent import model as model_module
     monkeypatch.setattr(model_module, "structured_model", SimpleNamespace(complete_json=AsyncMock(return_value={"knowledge_keywords": ["余额"]})))
     requests = []
+    alias_params = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append((request.method, request.url.path, request.headers.get("X-API-Key")))
+        if request.url.path == "/api/v1/knowledgebase/kb-1/wiki/pages":
+            alias_params.append((request.url.params.get("query"), request.url.params.get("status")))
+            return httpx.Response(200, json={"pages": []})
         if request.url.path == "/api/v1/knowledgebase/kb-1/wiki/search":
             return httpx.Response(
                 200,
@@ -53,8 +57,13 @@ def test_weknora_retrieval_reads_search_hits_and_returns_traceable_evidence(monk
     client = WeKnoraClient("https://weknora.example/api/v1", "wk-secret", httpx.MockTransport(handler))
     result = asyncio.run(client.research("贷款余额是多少", ["kb-1"]))
 
-    assert requests == [
+    # Text and alias lookups are concurrent. Reading the page follows both.
+    assert alias_params == [("余额", "published")]
+    assert sorted(requests[:2]) == [
+        ("GET", "/api/v1/knowledgebase/kb-1/wiki/pages", "wk-secret"),
         ("GET", "/api/v1/knowledgebase/kb-1/wiki/search", "wk-secret"),
+    ]
+    assert requests[2:] == [
         ("GET", "/api/v1/knowledgebase/kb-1/wiki/pages/concept/loan-balance", "wk-secret"),
     ]
     assert result.agent_id == "semora-workbench-knowledge-retrieval"

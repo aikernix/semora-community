@@ -1,15 +1,11 @@
 """Bounded relation repair inside the already selected query context.
 
-Discovery and evidence are intermediate artifacts. Only accepted joins enter the
-existing source packages/domain configuration; no query-specific relation store.
+Discovered joins are scoped to this run's prepared context, including for admins.
 """
 from __future__ import annotations
 
-import asyncio
-from contextlib import AsyncExitStack
 from copy import deepcopy
 from itertools import combinations
-import hashlib
 import json
 import logging
 import time
@@ -20,9 +16,11 @@ from semora_agent.model import TaskSupersededError
 
 from .relationship_inputs import build_inputs, digest, Checkpoints
 from .relationship_normalization import join_signature
+from .query_relation_policy import select_for_query
 from .run_state import revision
+from . import query_scope as query_policy
 
-VERSION = 'query-relation-repair-v3-bidirectional-coverage80'
+VERSION = 'query-relation-repair-v5-task-local'
 MAX_MODEL_CALLS = 12
 logger = logging.getLogger('semora.model')
 
@@ -124,204 +122,190 @@ async def supplement(workflow, run, question, ontology, scope, saved, report, *,
     source_ids = {o.get('dataSourceId') or ontology.get('dataSourceId') for o in objects.values()}
     if not all(source_ids):
         return False
+    if query_policy.restricted(run) and not source_ids <= set(run.authorization.allowed_data_source_ids or []):
+        raise PermissionError("关联取证范围无效")
     started = time.monotonic()
     attempt = {'status': 'researching', 'selected_objects': sorted(selected), 'pairs': pairs,
                'accepted': [], 'issues': [], 'model_calls': routing_calls}
     def event(name, **values):
         summaries = {'started': '正在验证当前查询缺少的信息对应关系',
-                     'published': '对应关系已验证并生效，继续查询',
-                     'finished': '对应关系处理完成' if attempt['status'] == 'published' else '对应关系尚未证实，已保留配置缺口供技术处理'}
+                     'applied': '已临时补齐对应关系，仅用于本次查询',
+                     'finished': '对应关系处理完成' if attempt['status'] == 'applied' else '对应关系尚未证实，已保留配置缺口供技术处理'}
         data = {'run_id': run.id, 'summary': summaries.get(name, ''), **values}
         logger.info(json.dumps({'event': 'query.relations.' + name, **data}, ensure_ascii=False))
         workflow.emit(run, 'query.relations.' + name, run.status, data, 'analyst')
     try:
-        async with AsyncExitStack() as stack:
-            # Sorted acquisition agrees with source modeling and avoids opposite-pair deadlocks.
-            for sid in sorted(source_ids):
-                lock = service.source_locks.setdefault(sid, asyncio.Lock())
-                await asyncio.wait_for(lock.acquire(), timeout=5)
-                stack.callback(lock.release)
+        # Read-only, per-run snapshots. Holding the writer lock during model
+        # calls makes simultaneous questions time out behind each other.
+        guard()
+        sources = {sid: service.datasources.repository.get(sid) for sid in source_ids}
+        table_maps = {sid: {} for sid in source_ids}
+        for obj in objects.values():
+            sid = obj.get('dataSourceId') or ontology.get('dataSourceId')
+            tid = obj.get('metadata', {}).get('sourceTableId') or obj['table']
+            table = next((t for t in sources[sid].scan_result.get('tables', []) if t['id'] == tid), None)
+            if table is None:
+                raise ValueError('selected_table_structure_unavailable')
+            table_maps[sid][tid] = deepcopy(table)
+        fingerprint = digest([VERSION, run.domain, question, pairs, table_maps])
+        previous = run.agent_memory.setdefault('query_relation_repairs', [])
+        if any(a.get('fingerprint') == fingerprint for a in previous):
+            return False
+        attempt['fingerprint'] = fingerprint
+        previous.append(attempt)
+        event('started', selected_objects=sorted(selected), pair_count=len(pairs))
+        cards = build_inputs(table_maps)
+        by_table = {(v['datasource_id'], v['physical_table']): v for v in cards.values()}
+        def card(name):
+            obj = objects[name]
+            return by_table[(obj.get('dataSourceId') or ontology.get('dataSourceId'),
+                             obj.get('metadata', {}).get('sourceTableId') or obj['table'])]
+        from semora_agent.model import structured_model
+        from .relationship_keywords import KeywordDiscovery, COMPARE_SYSTEM, comparison_card
+        from .relationship_contracts import ProposalOutput
+        from .datasource_modeling import model_candidate, package_relations, declared_candidates
+        from .relationship_context import request_size, REQUEST_LIMIT
+        checkpoints = Checkpoints()
+        job_id = 'query_' + digest([run.id, fingerprint])[:32]
+        state = checkpoints.load(job_id, fingerprint)
+        state['job_id'] = job_id
+        def save(): checkpoints.save(job_id, state)
+        engine = KeywordDiscovery(cards, structured_model, state, save, version=VERSION)
+        engine.max_model_calls = MAX_MODEL_CALLS - routing_calls
+        def disabled_signatures():
+            return {join_signature(c) for sid in source_ids for c in service.repository.list_candidates(sid)
+                    if c.get('status') == 'disabled' or (c.get('status') == 'rejected' and c.get('reviewed_by'))}
+        disabled = disabled_signatures()
+        proposed = {}
+        permitted_pairs = {frozenset((
+            (card(a)['datasource_id'], card(a)['physical_table']),
+            (card(b)['datasource_id'], card(b)['physical_table']))) for a, b in pairs}
+        for sid, tables in table_maps.items():
+            for candidate in declared_candidates(sid, list(tables.values())):
+                endpoints = frozenset((candidate[side + '_datasource_id'], candidate[side + '_table_id'])
+                                      for side in ('source', 'target'))
+                if endpoints in permitted_pairs and join_signature(candidate) not in disabled:
+                    proposed[join_signature(candidate)] = candidate
+        for left, right in pairs:
             guard()
-            sources = {sid: service.datasources.repository.get(sid) for sid in source_ids}
-            table_maps = {sid: {} for sid in source_ids}
-            for obj in objects.values():
-                sid = obj.get('dataSourceId') or ontology.get('dataSourceId')
-                tid = obj.get('metadata', {}).get('sourceTableId') or obj['table']
-                table = next((t for t in sources[sid].scan_result.get('tables', []) if t['id'] == tid), None)
-                if table is None:
-                    raise ValueError('selected_table_structure_unavailable')
-                table_maps[sid][tid] = deepcopy(table)
-            fingerprint = digest([VERSION, run.domain, question, pairs, table_maps])
-            previous = run.agent_memory.setdefault('query_relation_repairs', [])
-            if any(a.get('fingerprint') == fingerprint for a in previous):
-                return False
-            attempt['fingerprint'] = fingerprint
-            previous.append(attempt)
-            event('started', selected_objects=sorted(selected), pair_count=len(pairs))
-            cards = build_inputs(table_maps)
-            by_table = {(v['datasource_id'], v['physical_table']): v for v in cards.values()}
-            def card(name):
-                obj = objects[name]
-                return by_table[(obj.get('dataSourceId') or ontology.get('dataSourceId'),
-                                 obj.get('metadata', {}).get('sourceTableId') or obj['table'])]
-            from semora_agent.model import structured_model
-            from .relationship_keywords import KeywordDiscovery, COMPARE_SYSTEM, comparison_card
-            from .relationship_contracts import ProposalOutput
-            from .datasource_modeling import model_candidate, package_relations, declared_candidates, _json, GENERATOR_VERSION
-            from .relationship_context import request_size, REQUEST_LIMIT
-            checkpoints = Checkpoints()
-            job_id = 'query_' + digest([run.id, fingerprint])[:32]
-            state = checkpoints.load(job_id, fingerprint)
-            state['job_id'] = job_id
-            def save(): checkpoints.save(job_id, state)
-            engine = KeywordDiscovery(cards, structured_model, state, save, version=VERSION)
-            engine.max_model_calls = MAX_MODEL_CALLS - routing_calls
-            disabled = {join_signature(c) for sid in source_ids for c in service.repository.list_candidates(sid)
-                        if c.get('status') == 'disabled'}
-            proposed = {}
-            permitted_pairs = {frozenset((
-                (card(a)['datasource_id'], card(a)['physical_table']),
-                (card(b)['datasource_id'], card(b)['physical_table']))) for a, b in pairs}
-            for sid, tables in table_maps.items():
-                for candidate in declared_candidates(sid, list(tables.values())):
-                    endpoints = frozenset((candidate[side + '_datasource_id'], candidate[side + '_table_id'])
-                                          for side in ('source', 'target'))
-                    if endpoints in permitted_pairs and join_signature(candidate) not in disabled:
-                        proposed[join_signature(candidate)] = candidate
-            for left, right in pairs:
+            a, b = card(left), card(right)
+            payload = {'tables': [comparison_card(a), comparison_card(b)],
+                       'comparison_pairs': [[a['table_id'], b['table_id']]],
+                       'selected_objects': [{'object': name, 'table_id': card(name)['table_id']} for name in (left, right)],
+                       'request': question,
+                       'missing_requirements': [g.model_dump(mode='json') for g in report.technical_gaps
+                                                if g.kind == 'relation' and {left, right} <= set(g.objects)]}
+            if request_size(COMPARE_SYSTEM, payload) > REQUEST_LIMIT:
+                attempt['issues'].append({'pair': [left, right], 'reason': 'request_context_exceeded'})
+                continue
+            try:
+                response = await engine.request('query_pair', COMPARE_SYSTEM, payload, ProposalOutput)
                 guard()
-                a, b = card(left), card(right)
-                payload = {'tables': [comparison_card(a), comparison_card(b)],
-                           'comparison_pairs': [[a['table_id'], b['table_id']]],
-                           'selected_objects': [{'object': name, 'table_id': card(name)['table_id']} for name in (left, right)],
-                           'request': question,
-                           'missing_requirements': [g.model_dump(mode='json') for g in report.technical_gaps
-                                                    if g.kind == 'relation' and {left, right} <= set(g.objects)]}
-                if request_size(COMPARE_SYSTEM, payload) > REQUEST_LIMIT:
-                    attempt['issues'].append({'pair': [left, right], 'reason': 'request_context_exceeded'})
-                    continue
-                try:
-                    response = await engine.request('query_pair', COMPARE_SYSTEM, payload, ProposalOutput)
-                    guard()
-                    for value in response['relations']:
-                        try:
-                            endpoints = {cards[value[k]]['datasource_id'] for k in ('source_table_id', 'target_table_id')}
-                            candidate = model_candidate(value, cards, {sid: table_maps[sid] for sid in endpoints},
-                                                        run.domain if len(endpoints) > 1 else None)
-                            if candidate is not None and join_signature(candidate) not in disabled:
-                                proposed.setdefault(join_signature(candidate), candidate)
-                        except (ValueError, KeyError) as exc:
-                            attempt['issues'].append({'pair': [left, right], 'reason': 'invalid_proposal', 'detail': str(exc)[:200]})
-                except TaskSupersededError:
-                    raise
-                except Exception as exc:
-                    attempt['issues'].append({'pair': [left, right], 'reason': type(exc).__name__})
-                    logger.exception('query.relations.discovery_failed run_id=%s', run.id)
-            candidates = []
-            for candidate in proposed.values():
-                guard()
-                try:
-                    left = sources[candidate['source_datasource_id']]
-                    right = sources[candidate['target_datasource_id']]
-                    # A query-created permanent edge always obtains actual read-only evidence.
-                    profile = await service._profile(left, candidate, right if left.id != right.id else None)
-                    guard()
-                    candidate['evidence'].append({'kind': 'value_profile', 'statistics':
-                                                 {k: v for k, v in profile.items() if k != 'signature'}})
-                    candidates.append(candidate)
-                except TaskSupersededError:
-                    raise
-                except Exception as exc:
-                    attempt['issues'].append({'candidate_id': candidate['id'], 'reason': type(exc).__name__})
-                    logger.exception('query.relations.evidence_failed run_id=%s', run.id)
-            job = {'id': job_id + '_review', 'kind': 'query_relation_repair', 'domain': run.domain,
-                   'ephemeral': True, 'details': {'fresh': True, 'model_call_limit': max(0, MAX_MODEL_CALLS - routing_calls - state['metrics']['calls'])}}
-            if candidates:
-                await service._semantic_review(candidates, table_maps, job, discover=False)
+                for value in response['relations']:
+                    try:
+                        if {value['source_table_id'], value['target_table_id']} != {a['table_id'], b['table_id']}:
+                            raise ValueError('unexpected_pair')
+                        endpoints = {cards[value[k]]['datasource_id'] for k in ('source_table_id', 'target_table_id')}
+                        candidate = model_candidate(value, cards, {sid: table_maps[sid] for sid in endpoints},
+                                                    run.domain if len(endpoints) > 1 else None)
+                        if candidate is not None and join_signature(candidate) not in disabled:
+                            proposed.setdefault(join_signature(candidate), candidate)
+                    except (ValueError, KeyError) as exc:
+                        attempt['issues'].append({'pair': [left, right], 'reason': 'invalid_proposal', 'detail': str(exc)[:200]})
+            except (TaskSupersededError, PermissionError):
+                raise
+            except Exception as exc:
+                attempt['issues'].append({'pair': [left, right], 'reason': type(exc).__name__})
+                logger.exception('query.relations.discovery_failed run_id=%s', run.id)
+        candidates = []
+        for candidate in proposed.values():
             guard()
-            attempt['model_calls'] = routing_calls + state['metrics']['calls'] + job['details'].get('model_calls', 0)
-            accepted = [c for c in candidates if c.get('status') == 'accepted'
-                        and c.get('cardinality') in {'1:1', '1:N', 'N:1', 'N:N'}
-                        and not c.get('research_pending')]
-            attempt['decisions'] = [{'id': c['id'], 'status': c['status'], 'cardinality': c['cardinality']} for c in candidates]
-            # Check input freshness before any write. Ontology Core repeats this under DB locks.
-            for sid, tables in table_maps.items():
-                current = {t['id']: t for t in service.datasources.repository.get(sid).scan_result.get('tables', [])}
-                if any(digest(current.get(tid)) != digest(t) for tid, t in tables.items()):
-                    raise ValueError('selected_table_structure_changed')
-            from .relation_output import clean_relations
-            for sid in sorted(source_ids):
-                local = [c for c in accepted if c['source_datasource_id'] == c['target_datasource_id'] == sid]
-                if not local:
-                    continue
-                service.repository.memory_packages.pop(sid, None)
-                package = service.repository.get_package(sid)
-                relations = package_relations(local, field_mapping(package['payload']['objects']))
-                if len(relations) != len(local):
-                    raise ValueError('source_relation_mapping_incomplete')
+            try:
+                left = sources[candidate['source_datasource_id']]
+                right = sources[candidate['target_datasource_id']]
+                # Collect read-only evidence for these selected objects only.
+                profile = await service._profile(left, candidate, right if left.id != right.id else None)
                 guard()
-                await service.ontology.update_source_package({
-                    'dataSourceId': sid, 'schemaHash': package['schema_hash'], 'generatorVersion': GENERATOR_VERSION,
-                    'appendRelations': True, 'payload': clean_relations({'relations': relations}),
-                    'expectedTableHashes': {t['id']: hashlib.sha256(_json(t).encode()).hexdigest()
-                                            for t in sources[sid].scan_result.get('tables', [])}})
-                service.repository.memory_packages.pop(sid, None)
-                attempt['accepted'].extend(c['id'] for c in local)
-            cross = [c for c in accepted if c['source_datasource_id'] != c['target_datasource_id']]
-            if cross:
-                relations = []
-                for c in cross:
-                    mapping = {}
-                    for side in ('source', 'target'):
-                        obj = next(o for o in objects.values()
-                                   if (o.get('dataSourceId') or ontology.get('dataSourceId')) == c[side + '_datasource_id']
-                                   and (o.get('metadata', {}).get('sourceTableId') or o['table']) == c[side + '_table_id'])
-                        mapping[side] = next(iter(field_mapping([obj]).values()))
-                    relations.extend(package_relations([{**c, 'source_table_id': 'source', 'target_table_id': 'target'}], mapping))
-                if len(relations) != len(cross):
-                    raise ValueError('cross_relation_mapping_incomplete')
-                guard()
-                await service.ontology.append_cross_relations(clean_relations({
-                    'domain': run.domain, 'relations': relations, 'tableHashes': {
-                        sid: {tid: hashlib.sha256(_json(t).encode()).hexdigest() for tid, t in tables.items()}
-                        for sid, tables in table_maps.items()}}))
-                attempt['accepted'].extend(c['id'] for c in cross)
-            if not attempt['accepted']:
-                attempt['status'] = 'unproven'
-                return False
-            guard()
-            reference, latest = await workflow._ontology_snapshot(run.domain)
-            from .query_table_scope import keep_pinned_scope
-            reference, latest = keep_pinned_scope(reference, latest, ontology)
-            guard()
-            from .prepared_context import context_packet, input_binding, authorized_objects
-            if not selected <= authorized_objects(run, latest).keys():
-                raise ValueError('selected_object_authorization_changed')
-            # Restrict graph and catalog while rebuilding: no bridge-table expansion.
-            bounded = {**latest, 'objects': [o for o in latest['objects'] if o['name'] in selected],
-                       'relations': [r for r in latest['relations'] if {r['from'], r['to']} <= selected]}
-            packet = context_packet(workflow, run, bounded, sorted(selected))
-            if set(packet['selected_objects']) != selected:
-                raise ValueError('relation_repair_changed_selected_tables')
-            run.ontology = reference
-            ontology.clear()
-            ontology.update(latest)
-            # Retain knowledge and retrieval settings; replace only structural context.
-            saved['packet'] = {**saved['packet'], **packet}
-            saved['binding'] = input_binding(run, ontology, scope)
-            run.agent_memory['prepared_context'] = [saved]
-            report.technical_gaps = [g for g in report.technical_gaps if not (
-                g.kind == 'relation' and not g.depends_on and set(g.objects) <= selected
-                and connected(g.objects, packet['relations']))]
-            # Old prose may describe the pre-repair configuration. Rebuild the
-            # public description from the request and the structured business
-            # sequence, without rerunning table selection or business analysis.
-            report.summary = question[:1200]
-            report.skeleton = report.requirements.sequence[:12]
-            attempt['status'] = 'published'
-            event('published', relationship_ids=attempt['accepted'], remaining_gaps=len(report.technical_gaps))
-            return True
-    except TaskSupersededError:
+                candidate['evidence'].append({'kind': 'value_profile', 'statistics':
+                                             {k: v for k, v in profile.items() if k != 'signature'}})
+                candidates.append(candidate)
+            except (TaskSupersededError, PermissionError):
+                raise
+            except Exception as exc:
+                detail = getattr(exc, 'detail', None)
+                probes = detail.get('directions', {}) if isinstance(detail, dict) else {}
+                unavailable = any(p.get('db_error_type') == 'connect' for p in probes.values())
+                attempt['issues'].append({'candidate_id': candidate['id'],
+                                          'reason': 'source_unreachable' if unavailable else type(exc).__name__})
+                logger.exception('query.relations.evidence_failed run_id=%s', run.id)
+        job = {'id': job_id + '_review', 'kind': 'query_relation_repair', 'domain': run.domain,
+               'query_request': question,
+               'ephemeral': True, 'details': {'fresh': True, 'model_call_limit': max(0, MAX_MODEL_CALLS - routing_calls - state['metrics']['calls'])}}
+        if candidates:
+            await service._semantic_review(candidates, table_maps, job, discover=False)
+        guard()
+        attempt['model_calls'] = routing_calls + state['metrics']['calls'] + job['details'].get('model_calls', 0)
+        guard()
+        accepted, attempt['decisions'] = select_for_query(
+            candidates, permitted_pairs, disabled_signatures() if candidates else disabled)
+        if not accepted:
+            attempt['status'] = 'unproven'
+            return False
+        # The physical scan can change while a model is reviewing the evidence.
+        for sid, tables in table_maps.items():
+            current = {t['id']: t for t in service.datasources.repository.get(sid).scan_result.get('tables', [])}
+            if any(digest(current.get(tid)) != digest(t) for tid, t in tables.items()):
+                raise ValueError('selected_table_structure_changed')
+        # Source and target may have identical physical names on separate
+        # sources. Scope the mapping by both source and physical table.
+        mappings = {(card(name)['datasource_id'], card(name)['physical_table']):
+                    next(iter(field_mapping([obj]).values())) for name, obj in objects.items()}
+        relations = []
+        for candidate in accepted:
+            mapping = {side: mappings[(candidate[side + '_datasource_id'], candidate[side + '_table_id'])]
+                       for side in ('source', 'target')}
+            # Project a copy through the existing SQL-condition renderer.
+            local = {**candidate, 'status': 'accepted', 'source_table_id': 'source', 'target_table_id': 'target'}
+            for edge in package_relations([local], mapping):
+                edge['evidenceStatus'] = 'temporary'
+                edge['label'] = '本次查询临时关联'
+                relations.append(edge)
+        if len(relations) != len(accepted):
+            raise ValueError('relation_mapping_incomplete')
+
+        from .prepared_context import context_packet, input_binding
+        existing = [r for r in ontology.get('relations', []) if {r['from'], r['to']} <= selected]
+        bounded = {**ontology, 'objects': list(objects.values()), 'relations': existing + relations}
+        packet = context_packet(workflow, run, bounded, sorted(selected))
+        if set(packet['selected_objects']) != selected:
+            raise ValueError('relation_repair_changed_selected_tables')
+        def resolved(gap):
+            names = set(gap.objects)
+            return (gap.kind == 'relation' and not gap.depends_on and names <= selected
+                    and any({r['from'], r['to']} <= names for r in relations)
+                    and connected(names, packet['relations']))
+        remaining = [g for g in report.technical_gaps if not resolved(g)]
+        if len(remaining) == len(report.technical_gaps):
+            attempt['status'] = 'unproven'
+            return False
+        guard()
+        # Objects have already been enriched with dictionary hints. Only
+        # refresh graph-dependent fields when adding task-local relations.
+        saved['packet'] = {**packet, **saved['packet'], 'selected_objects': packet['selected_objects'],
+                           'relations': packet['relations'], 'gaps': packet['gaps']}
+        saved['binding'] = input_binding(run, ontology, scope)
+        run.agent_memory['prepared_context'] = [saved]
+        report.technical_gaps = remaining
+        attempt['accepted'] = [c['id'] for c in accepted]
+        # Old prose may describe the pre-repair configuration. Rebuild the
+        # public description from the request and the structured business
+        # sequence, without rerunning table selection or business analysis.
+        report.summary = question[:1200]
+        report.skeleton = report.requirements.sequence[:12]
+        attempt['status'] = 'applied'
+        event('applied', relationship_ids=attempt['accepted'], remaining_gaps=len(report.technical_gaps))
+        return True
+    except (TaskSupersededError, PermissionError):
         raise
     except Exception as exc:
         attempt['status'] = 'incomplete'
@@ -344,11 +328,13 @@ async def supplement(workflow, run, question, ontology, scope, saved, report, *,
                     checkpoints.save(job_id + '_review', review_state)
             except Exception:
                 logger.exception('query.relations.checkpoint_cleanup_failed run_id=%s', run.id)
-        if attempt['status'] != 'published':
+        if attempt['status'] != 'applied':
             # Existing UI renders technical_gaps; retain original details and the action to take.
             for gap in report.technical_gaps:
                 if gap.kind == 'relation' and set(gap.objects) <= selected:
                     note = '自动补关联未能证实，请技术人员核对字段含义、完整关联条件及数据证据。'
+                    if any(i.get('reason') == 'source_unreachable' for i in attempt['issues']):
+                        note = '核验关联时无法连接数据源，请技术人员检查连接，恢复后重新检查本次查询。'
                     if not gap.resolution.startswith(note):
                         gap.resolution = note + gap.resolution[:700]
         event('finished', status=attempt['status'], accepted_count=len(attempt['accepted']),

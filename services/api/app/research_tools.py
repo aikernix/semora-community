@@ -179,9 +179,12 @@ class ResearchTools:
         self,
         object_name: str,
         field: str,
-        reason: Annotated[str, Field(min_length=1, max_length=300)],
+        reason: Annotated[str, Field(
+            min_length=1, max_length=300,
+            description="说明要核实的取值或存储形式，以及它会影响哪项查询判断。",
+        )],
     ) -> dict:
-        """核实已选字段的实际标签、特殊值或空值；用户要求检查某类记录时先用此工具。只返回有限去重值，不接受 SQL。"""
+        """核实字段的实际取值、存储形式、特殊值或空值。可能影响筛选、计算、分组或排序时主动探查。object_name 填对象的 name，field 填该对象属性的 name。仅返回有限去重值，不据此推断编码含义、替用户选择统计口径或断言某值不存在。不接受 SQL。"""
         from .field_value_probe import inspect_values
 
         if not reason.strip():
@@ -305,9 +308,9 @@ class ResearchTools:
                 ),
             ] = "",
         ) -> dict:
-            """仅在已有知识不足时，用一个关键词补检索绑定知识库，不为扩大主题继续搜索。"""
+            """用一个关键词补查首轮资料缺少的必要文档事实。已有可选口径时直接请用户确认。普通筛选值、简称和编码映射交给字段核对。"""
             kb_id = resolve_kb(kb_id)
-            if kb_id is None:
+            if kb_id is None or kb_id not in (self.ontology.get("knowledgeBaseIds") or []):
                 return scope_error()
             missing = missing_information(reason)
             if missing:
@@ -330,7 +333,7 @@ class ResearchTools:
                     lambda: self.knowledge_provider._wiki_search(kb_id, re.escape(keyword), limit=8),
                 )
                 self.knowledge_searches[key] = None if raw is None else list({
-                    row["slug"]: row for row in raw if row.get("slug")
+                    row["slug"]: row for row in raw if isinstance(row, dict) and isinstance(row.get("slug"), str) and row["slug"]
                 }.values())
             rows = self.knowledge_searches[key]
             if rows is None:
@@ -374,7 +377,7 @@ class ResearchTools:
         ) -> dict:
             """已有知识不足时，沿已发现的页面或关联链接补读；不自动遍历知识图谱。"""
             kb_id = resolve_kb(kb_id)
-            if kb_id is None:
+            if kb_id is None or kb_id not in (self.ontology.get("knowledgeBaseIds") or []):
                 return scope_error()
             missing = missing_information(reason)
             if missing:
@@ -445,7 +448,7 @@ class ResearchTools:
         ) -> dict:
             """存在具体证据缺口或冲突时，回溯已读Wiki引用的原文；资料足够时不调用。"""
             kb_id = resolve_kb(kb_id)
-            if kb_id is None:
+            if kb_id is None or kb_id not in (self.ontology.get("knowledgeBaseIds") or []):
                 return scope_error()
             missing = missing_information(reason)
             if missing:
@@ -455,6 +458,8 @@ class ResearchTools:
             page = max(1, min(page, 20))
             key = (kb_id, document_id, page)
             if key not in self.source_pages:
+                if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", document_id):
+                    return scope_error()
                 response = await retry_knowledge_step(
                     "read_source_page",
                     lambda: self.knowledge_provider._request(
@@ -474,6 +479,10 @@ class ResearchTools:
             oversized = False
             for chunk in self.source_pages[key]:
                 if not isinstance(chunk, dict):
+                    continue
+                if (chunk.get("knowledge_base_id", kb_id) != kb_id
+                        or chunk.get("knowledge_id", document_id) != document_id
+                        or chunk.get("is_enabled") is False):
                     continue
                 passages, skipped = passage_pages(chunk.get("content"), keywords, READ_BYTES - 1536)
                 oversized |= skipped

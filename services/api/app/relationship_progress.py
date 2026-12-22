@@ -1,9 +1,60 @@
-"""Read-only progress projection over job stages and persisted work records."""
+"""Relationship analysis stage reporting and read-only progress projection."""
 
+import asyncio
 from collections import Counter
 from datetime import timezone
+from time import monotonic
 
 from .relationship_work import job_input_hash
+
+# Reserve most of the percentage for discovery and candidate verification.
+# Every window advances with completed work, never with elapsed time.
+STAGE_WINDOWS = {
+    'extracting_keywords': (9, 21),
+    'extracting_cross_keywords': (9, 17),
+    'retrieving_keywords': (21, 25),
+    'cross_retrieval': (17, 25),
+    'organizing_recall_groups': (25, 31),
+    'comparing': (31, 54),
+    'analyzing_large_groups': (54, 62),
+    'comparing_cross_source': (25, 62),
+    'processing_proposals': (62, 66),
+    'researching': (66, 92),
+    'auditing_evidence': (92, 94),
+    'auditing_domains': (94, 98),
+}
+
+
+class StageProgress:
+    """Count each work unit once across discovery waves within one execution."""
+
+    def __init__(self):
+        self.completed = {}
+
+    def measure(self, phase, done, total, failed=None):
+        prior, errors = self.completed.get(phase, (0, 0))
+        counts = {'done': prior + done, 'total': prior + total}
+        if failed is not None:
+            counts['failed'] = errors + failed
+        if done == total:
+            self.completed[phase] = counts['done'], counts.get('failed', 0)
+        start, end = STAGE_WINDOWS.get(phase, (0, 0))
+        return start + (end - start) * done // max(1, total), counts
+
+
+async def progress_items(values, phase, report):
+    """Track sequential work without creating a job write per keyword or candidate."""
+    total = len(values)
+    if total and report:
+        await report(phase, 0, total)
+    last = monotonic()
+    for done, value in enumerate(values, 1):
+        yield value
+        if report and (done == total or monotonic() - last >= 0.5):
+            await report(phase, done, total)
+            last = monotonic()
+            await asyncio.sleep(0)
+
 
 WORK_PHASES = {
     'cross_keywords': 'extracting_cross_keywords',
@@ -67,7 +118,7 @@ def relationship_progress(repository, job):
     terminal = job['status'] in {'completed', 'completed_with_pending', 'failed', 'cancelled'}
     updated = iso(job.get('updated_at'))
     phases = {}
-    failed_counts = Counter(failure['stage'] for failure in details.get('discovery_failures', [])
+    failed_counts = Counter(WORK_PHASES.get(failure['stage'], failure['stage']) for failure in details.get('discovery_failures', [])
                             if failure.get('stage') not in {None, 'recall_coverage'})
     failed_counts.update(details.get('research_failure_counts') or (
         {'researching': details['research_pending']} if details.get('research_pending') else {}))

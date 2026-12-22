@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import RowActionIcon from './RowActionIcon.vue'
 import { computed } from 'vue'
 const props=withDefaults(defineProps<{
   sourceTable:string;targetTable:string;sourceFields:string[];targetFields:string[]
@@ -20,7 +21,7 @@ const conditionText=computed(()=>props.condition||props.sourceFields.map((field,
       <details v-if="conditionText" class="relation-condition"><summary>查看完整关联条件</summary><code>{{conditionText}}</code></details>
       <div class="relation-badges"><t-tag :theme="status==='accepted'?'success':status==='pending'?'warning':'default'" variant="light">{{statusLabel}}</t-tag><t-tag v-if="optional" variant="light">可选关联</t-tag></div>
       <div v-if="canManage" class="relation-actions">
-        <t-button size="small" v-if="status==='accepted'||status==='pending'||!known" variant="text" :disabled="busy" @click="emit('edit')">编辑</t-button>
+        <t-button size="small" v-if="status==='accepted'||status==='pending'||!known" variant="text" :disabled="busy" title="编辑关联关系" @click="emit('edit')"><RowActionIcon kind="edit" label="编辑" /></t-button>
         <t-button size="small" v-if="status==='accepted'" variant="text" theme="danger" :disabled="busy" @click="emit('decision','disable')">停用</t-button>
         <template v-else-if="status==='pending'"><small v-if="!known">基数未确定，请先编辑</small><t-button size="small" variant="text" theme="primary" :loading="busy" :disabled="busy||!known" @click="emit('decision','approve')">同意</t-button><t-button size="small" variant="text" theme="danger" :disabled="busy" @click="emit('decision','reject')">拒绝</t-button></template>
         <t-button size="small" v-else variant="text" theme="primary" :loading="busy" :disabled="busy||!known" @click="emit('decision','enable')">启用</t-button>

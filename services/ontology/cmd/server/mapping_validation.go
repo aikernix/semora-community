@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 var identifierPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -20,6 +21,17 @@ func sqlReferences(value string) []string {
 	return result
 }
 
+// A scanned physical column is opaque data, not an expression. Its exact spelling
+// is checked against the catalog on publication. Logical identifiers stay strict.
+func validColumnMapping(object ObjectClass, column string) bool {
+	if identifierPattern.MatchString(column) {
+		return true
+	}
+	tableID, _ := object.Metadata["sourceTableId"].(string)
+	return tableID != "" && object.DataSourceID != "" && packageTag(object.Metadata) == object.DataSourceID &&
+		strings.TrimSpace(column) != "" && strings.IndexFunc(column, func(r rune) bool { return !unicode.IsPrint(r) }) == -1
+}
+
 // Only validate definition integrity here. Target SQL syntax, functions and
 // cross-source execution strategies belong to query generation and the database.
 func validateMappings(ontology Ontology) []ValidationIssue {
@@ -32,7 +44,7 @@ func validateMappings(ontology Ontology) []ValidationIssue {
 		declared := map[string]bool{}
 		for j, property := range object.Properties {
 			declared[property.Column] = true
-			if !identifierPattern.MatchString(property.Name) || !identifierPattern.MatchString(property.Column) {
+			if !identifierPattern.MatchString(property.Name) || !validColumnMapping(object, property.Column) {
 				issues = append(issues, ValidationIssue{fmt.Sprintf("%s.properties[%d]", path, j), "属性名和物理列必须是有效标识符"})
 			}
 		}

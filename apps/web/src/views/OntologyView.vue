@@ -2,15 +2,55 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api } from '../api'
 import RelationshipProgressDrawer from '../components/RelationshipProgressDrawer.vue'
+import { phaseLabel, stageProgress } from '../relationshipProgress'
 import { hasRole } from '../auth'
 import DeleteResourceDialog from '../components/DeleteResourceDialog.vue'
 import { ontologyNames } from '../ontologyNames'
 import { fieldPairs, mappingCondition, type FieldPair } from '../relationshipCondition'
+import ResourceSwitcher from '../components/ResourceSwitcher.vue'
+import DomainDirectory from '../components/DomainDirectory.vue'
+import DomainBindings from '../components/DomainBindings.vue'
+import DomainBindingNode from '../components/DomainBindingNode.vue'
+import { directoryTime } from '../directoryTime'
+import DomainKnowledge from '../modules/knowledge/DomainKnowledge.vue'
+import { AddIcon, ChevronLeftIcon, ChevronRightIcon, LayersIcon, LinkIcon, RelationIcon } from 'tdesign-icons-vue-next'
 import DatabaseIcon from '../components/DatabaseIcon.vue'
 import RelationshipCard from '../components/RelationshipCard.vue'
 
-const domains = ref<any[]>([])
+const mayCreate = hasRole('data_steward','admin')
+const mayRename = computed(() => hasRole('data_steward', 'admin'))
+const mayDelete = computed(() => hasRole('admin'))
+const initializing=ref(true)
+type DomainSummary = { name:string; domain:string; status:string; updatedAt?:string }
+const domains = ref<DomainSummary[]>([])
 const selectedDomain = ref('')
+const tab = ref<'bindings' | 'pairs'>('bindings')
+const loadingRelations = ref(false)
+const knowledge = ref<InstanceType<typeof DomainKnowledge>>()
+const showModelDetails = ref(false)
+const directoryItems = computed(() => domains.value.map(item => {
+  const configured = item.status === 'configured'
+  return {
+    key:item.domain, name:item.name, group:configured ? '已配置' : '待配置',
+    configured, keywords:item.domain, meta:item.updatedAt ? directoryTime(item.updatedAt) : undefined,
+  }
+}))
+const activeItem = computed(() => directoryItems.value.find(item => item.key === selectedDomain.value))
+// Refresh the list after a binding changes without reloading the editor or its analysis jobs.
+let summaryRequest = 0
+async function refreshSummary() {
+  const request = ++summaryRequest
+  try {
+    const {data} = await api.get<DomainSummary[]>('/ontology/configurations')
+    if (request === summaryRequest) {
+      domains.value = data
+      if (selectedDomain.value && !activeItem.value) backToList()
+    }
+  } catch {
+    if (request === summaryRequest) error.value = '已保存变更，业务域列表刷新失败，请刷新页面。'
+  }
+}
+watch(selectedDomain, () => { showModelDetails.value = false })
 const ontology = ref<any>(null)
 const dataSources = ref<any[]>([])
 const names = computed(()=>ontologyNames(ontology.value,dataSources.value))
@@ -24,7 +64,6 @@ const editingDomainRelationId = ref('')
 const reviewCounts = computed(() => Object.fromEntries(['accepted','pending','disabled'].map(status=>[status,domainRelationRows.value.filter(row=>row.status===status).length])))
 const pairKey=(a:string,b:string)=>JSON.stringify([a,b].sort())
 const selectedPairKey=ref('')
-const pairDrawerVisible=ref(false)
 const pairPickerVisible=ref(false)
 const crossJobs=ref<Record<string,any>>({})
 const startingPair=ref('')
@@ -78,17 +117,60 @@ const createVisible = ref(false)
 const creating = ref(false)
 const createError = ref('')
 const newDomain = ref({ name: '', domain: '' })
-const deletingDomain = ref<{ domain: string; name: string } | null>(null)
+type DomainTarget = Pick<DomainSummary, 'domain' | 'name'>
+const renamingDomain = ref<DomainTarget | null>(null)
+const renameInput = ref<{ focus: () => void }>()
+const renameValue = ref('')
+const renameError = ref('')
+const deletingDomain = ref<DomainTarget | null>(null)
 const deletionBusy = ref(false)
 const deletionError = ref('')
-function openDeleteDomain() {
-  if (!ontology.value) return
+const busy = computed(() => initializing.value || saving.value || knowledge.value?.saving ||
+  creating.value || deletionBusy.value || !!startingPair.value || !!cancellingPair.value)
+const canSaveName = computed(() => mayRename.value && !busy.value && !!renameValue.value.trim() &&
+  renameValue.value.trim() !== renamingDomain.value?.name)
+function openRename(domain: string) {
+  const item = domains.value.find(row => row.domain === domain)
+  if (!item || !mayRename.value || busy.value) return
+  renamingDomain.value = { domain, name: item.name }
+  renameValue.value = item.name
+  renameError.value = ''
+}
+async function renameDomain() {
+  const domain = renamingDomain.value?.domain
+  if (!domain || !canSaveName.value) return
+  const version = loadVersion
+  saving.value = true
+  renameError.value = ''
+  try {
+    const { data } = await api.patch<{ domain: string; name: string }>(
+      `/ontology/domains/${encodeURIComponent(domain)}`, { name: renameValue.value.trim() },
+    )
+    if (version !== loadVersion) return
+    const item = domains.value.find(row => row.domain === domain)
+    if (data.domain !== domain || !item) {
+      renameError.value = '业务域信息已变化，请刷新后重试'
+      return
+    }
+    item.name = data.name
+    renamingDomain.value = null
+    void refreshSummary()
+  } catch (cause: any) {
+    if (version !== loadVersion) return
+    const detail = cause.response?.data?.detail
+    renameError.value = typeof detail === 'string' ? detail : '修改业务域名称失败，请检查名称后重试'
+  } finally { saving.value = false }
+}
+
+function openDeleteDomain(domain: string) {
+  const item = domains.value.find(row => row.domain === domain)
+  if (!item || !mayDelete.value || busy.value) return
   deletionError.value = ''
-  deletingDomain.value = { domain: ontology.value.domain, name: ontology.value.name }
+  deletingDomain.value = { domain, name: item.name }
 }
 async function deleteDomain() {
   const item = deletingDomain.value
-  if (!item || deletionBusy.value || !hasRole('admin')) return
+  if (!item || deletionBusy.value || !mayDelete.value) return
   deletionBusy.value = true
   deletionError.value = ''
   try {
@@ -98,11 +180,8 @@ async function deleteDomain() {
     return
   } finally { deletionBusy.value = false }
   deletingDomain.value = null
-  if (selectedDomain.value === item.domain) {
-    selectedDomain.value = ''
-    ontology.value = null
-  }
-  await load()
+  domains.value = domains.value.filter(row => row.domain !== item.domain)
+  void refreshSummary()
   message.value = `已删除业务域「${item.name}」。`
 }
 let loadVersion = 0
@@ -116,43 +195,74 @@ function editable(value: any) {
   const { knowledgeBaseIds, version, dataSourceId, ...configuration } = value
   return configuration
 }
+let catalogRequest: ReturnType<typeof fetchSourceCatalog> | undefined
 async function loadDomains() {
-  const [items, sources] = await Promise.all([api.get('/ontology/configurations'), api.get('/datasources')])
+  const request = ++summaryRequest
+  const items = await api.get<DomainSummary[]>('/ontology/configurations')
+  if (request !== summaryRequest) return
   domains.value = items.data
-  dataSources.value = sources.data
+  if (selectedDomain.value && !activeItem.value) backToList()
+  catalogRequest = undefined
+  if (!selectedDomain.value) {
+    sourcePackages.value = {}
+  } else {
+    await loadCatalog()
+  }
+}
+
+// The full catalog is used only by the unrestricted editor. Share it across quick switches.
+async function fetchSourceCatalog() {
+  const {data: sources} = await api.get('/datasources')
   const packages: Record<string, any> = {}
-  await Promise.all(dataSources.value.map(async source => {
+  await Promise.all(sources.map(async (source:any) => {
     try { packages[source.id] = (await api.get(`/datasources/${source.id}/source-ontology`)).data }
     catch (reason: any) { if (reason.response?.status !== 404) throw reason }
   }))
-  sourcePackages.value = packages
-  if (!domains.value.some(item => item.domain === selectedDomain.value)) selectedDomain.value = domains.value[0]?.domain || ''
+  return { sources, packages }
+}
+async function loadCatalog() {
+  const request = catalogRequest ??= fetchSourceCatalog()
+  try {
+    const catalog = await request
+    if (request !== catalogRequest) return
+    dataSources.value = catalog.sources
+    sourcePackages.value = catalog.packages
+  } catch (reason) {
+    if (request === catalogRequest) catalogRequest = undefined
+    throw reason
+  }
 }
 const boundSourceIds = computed(() => new Set([
   ...(ontology.value?.sourcePackageRefs || []).map((item: any) => item.dataSourceId),
   ...(ontology.value?.objects || []).map((item: any) => item.dataSourceId || ontology.value?.dataSourceId),
 ].filter(Boolean)))
+function modelingStatus(id: string) {
+  return isModeledSource(id) ? '建模已完成' : sourcePackages.value[id]?.status === 'stale' ? '需更新' : '尚未完成建模'
+}
 function isModeledSource(sourceId: string) {
   return ['ready', 'ready_with_pending'].includes(sourcePackages.value[sourceId]?.status)
 }
 const crossSources = computed(() => dataSources.value.filter(source => boundSourceIds.value.has(source.id) && isModeledSource(source.id)))
 const boundSources = computed(() => dataSources.value.filter(source => boundSourceIds.value.has(source.id)))
-const availableSources = computed(() => dataSources.value.filter(source => !boundSourceIds.value.has(source.id) && isModeledSource(source.id)))
+const mappedObjectCount = computed(() => ontology.value?.objects?.length || 0)
+const availableSources = computed(() => dataSources.value.filter(source =>
+  !boundSourceIds.value.has(source.id) && isModeledSource(source.id)))
 const canBindSource = computed(() => availableSources.value.some(source => source.id === sourceToAdd.value))
 watch([relationFilter,selectedPairKey],()=>relationPage.value=1)
 watch(()=>visibleRelations.value.length,total=>relationPage.value=Math.min(relationPage.value,Math.max(1,Math.ceil(total/20))))
 function openSourcePicker() { sourceToAdd.value = ''; sourcePickerVisible.value = true }
 async function bindSource(sourceId: string) {
-  if (saving.value || !availableSources.value.some(source => source.id === sourceId)) return
+  const source = availableSources.value.find(source => source.id === sourceId)
+  if (saving.value || !source) return
   saving.value = true; error.value = ''
-  try { ontology.value = mapped((await api.post(`/ontology/configurations/${selectedDomain.value}/sources/${sourceId}`)).data); await loadDomainRelations(); sourcePickerVisible.value = false; sourceToAdd.value = ''; message.value = '数据源已添加到当前业务域。' }
+  try { ontology.value = mapped((await api.post(`/ontology/configurations/${selectedDomain.value}/sources/${sourceId}`)).data); await loadDomainRelations(); sourcePickerVisible.value = false; sourceToAdd.value = ''; message.value = '数据源已添加到当前业务域。'; void refreshSummary() }
   catch (reason: any) { error.value = reason.response?.data?.detail || '绑定数据源失败' }
   finally { saving.value = false }
 }
 async function loadDomainRelations() {
-  const domain=selectedDomain.value
+  const domain=selectedDomain.value,version=loadVersion
   const result=(await api.get(`/ontology/configurations/${domain}/relationships`)).data
-  if(domain===selectedDomain.value)domainRelationRows.value=result.items||[]
+  if(domain===selectedDomain.value&&version===loadVersion)domainRelationRows.value=result.items||[]
 }
 async function unbindSource() {
   const source=unbindingSource.value
@@ -166,8 +276,9 @@ async function unbindSource() {
     await loadDomainRelations()
     crossJobs.value = Object.fromEntries(Object.entries(crossJobs.value).filter(([, job]) =>
       job.datasource_id !== source.id && job.peer_datasource_id !== source.id))
-    if(!selectedPair.value)pairDrawerVisible.value=false
+    if(!selectedPair.value)selectedPairKey.value=''
     message.value='已解除当前业务域的绑定，相关跨库关系已移除。数据源本身保留。'
+    void refreshSummary()
   } catch(reason:any){error.value=reason.response?.data?.detail||'解除绑定失败'}
   finally{saving.value=false}
 }
@@ -175,7 +286,7 @@ async function reviewRelation(row:any,action:string) {
   saving.value=true;error.value=''
   try{
     ontology.value=mapped((await api.post(`/ontology/configurations/${selectedDomain.value}/relationships/${row.id}/decision`,{action})).data)
-    await loadDomainRelations();message.value='关联关系已更新。'
+    await loadDomainRelations();message.value='关联关系已更新。';void refreshSummary()
   }catch(reason:any){error.value=reason.response?.data?.detail||'关系更新失败'}
   finally{saving.value=false}
 }
@@ -186,7 +297,7 @@ function editReviewRelation(row:any) {
   setRelationFields(row.relation)
   editingDomainRelationId.value=row.id
 }
-function openPair(pair:any){selectedPairKey.value=pair.key;relationFilter.value='all';pairDrawerVisible.value=true}
+function openPair(pair:any){selectedPairKey.value=pair.key;relationFilter.value='all'}
 function openPairPicker(){error.value='';crossLeft.value='';crossRight.value='';pairPickerVisible.value=true}
 const progressTarget = ref<{ title:string; mode:'cross'; load:()=>Promise<any> }>()
 function openProgress(pair:any) {
@@ -208,7 +319,7 @@ async function resumeCrossAnalysis(pair:any){
   }catch(reason:any){if(domain===selectedDomain.value)error.value=reason.response?.data?.detail||'继续分析失败'}
   finally{if(domain===selectedDomain.value&&version===loadVersion)startingPair.value=''}
 }
-function pairState(pair:any){return pair.job?.status==='cancelling'?'正在取消':!terminalJob(pair.job)?'正在分析':pair.job?.status==='cancelled'?'已取消':pair.job?.status==='failed'?'分析失败':(pair.job?.details?.technical_incomplete||pair.job?.details?.research_pending)?'部分分析未完成':pair.counts.pending?'有待审核':pair.rows.length?'已有关联':pair.job?'已分析':'未分析'}
+function pairState(pair:any){return pair.job?.status==='cancelling'?'正在取消':!terminalJob(pair.job)?'正在分析':pair.job?.status==='cancelled'?'已取消':pair.job?.status==='failed'?'分析失败':(pair.job?.details?.technical_incomplete||pair.job?.details?.research_pending)?'部分分析未完成':pair.counts.pending?`待审核 ${pair.counts.pending}`:pair.rows.length?'已有关联':pair.job?'已分析':'未分析'}
 function canCancel(pair:any){return !terminalJob(pair.job)&&pair.job.phase!=='publishing'&&pair.job.status!=='cancelling'&&!cancellingPair.value}
 async function cancelCrossAnalysis(pair:any){
   if(!canCancel(pair))return
@@ -240,7 +351,8 @@ async function pollCross() {
   if(domain!==selectedDomain.value||version!==loadVersion)return
   if(finished){
     try{const result=await api.get(`/ontology/configurations/${domain}`);if(domain!==selectedDomain.value||version!==loadVersion)return;ontology.value=mapped(result.data);await loadDomainRelations()}
-    catch(reason:any){error.value=reason.response?.data?.detail||'无法更新关联结果'}
+    catch(reason:any){if(version===loadVersion)error.value=reason.response?.data?.detail||'无法更新关联结果'}
+    if(version!==loadVersion)return
   }
   if(Object.values(crossJobs.value).some(job=>!terminalJob(job)))crossTimer=setTimeout(()=>void pollCross(),1500)
 }
@@ -259,7 +371,9 @@ async function analyzeCrossSource(left=crossLeft.value,right=crossRight.value) {
 }
 function crossMessage(job: any) {
   const details = job.details || {}
-  const parts = [`跨源分析：${job.phase} · ${job.progress}%`]
+  const parts = [phaseLabel(job.phase, true)]
+  const count = stageProgress(job.phase, details.stage_done, details.stage_total)
+  if (count) parts.push(count)
   if (details.shared_keyword_count !== undefined) parts.push(`双边关键词 ${details.shared_keyword_count} 个`)
   if (details.cross_candidate_pairs !== undefined) parts.push(`候选表对 ${details.cross_candidate_pairs} 组`)
   if (details.accepted !== undefined) parts.push(`已生效 ${details.accepted} 条`)
@@ -267,17 +381,18 @@ function crossMessage(job: any) {
   return parts.join(' · ')
 }
 function selectDomain(domain: string) {
-  if (selectedDomain.value === domain) return
+  if (domain === selectedDomain.value || busy.value || !domains.value.some(item => item.domain === domain)) return
   selectedDomain.value = domain
   void loadDomain()
 }
 
-async function loadDomain() {
-  const domain = selectedDomain.value
-  const version = ++loadVersion
+function resetWorkspace() {
+  ++loadVersion
   if(crossTimer)clearTimeout(crossTimer)
-  crossJobs.value={};selectedPairKey.value='';pairDrawerVisible.value=false;pairPickerVisible.value=false;startingPair.value='';analysisConfirmation.value=null;cancellingPair.value=''
+  crossJobs.value={};selectedPairKey.value='';pairPickerVisible.value=false;startingPair.value='';analysisConfirmation.value=null;cancellingPair.value=''
   ontology.value = null
+  progressTarget.value = undefined
+  loadingRelations.value = false
   domainRelationRows.value=[]
   relationFilter.value='all'
   unbindingSource.value=null
@@ -286,20 +401,47 @@ async function loadDomain() {
   deletingRelation.value = null
   message.value = ''
   error.value = ''
+}
+
+function backToList() {
+  selectedDomain.value = ''
+  tab.value = 'bindings'
+  resetWorkspace()
+}
+
+async function loadDomain() {
+  const domain = selectedDomain.value
   if (!domain) return
+  resetWorkspace()
+  const version = loadVersion
+  loadingRelations.value = true
   try {
-    const result = (await api.get(`/ontology/configurations/${domain}`)).data
+    const [configuration] = await Promise.all([
+      api.get(`/ontology/configurations/${domain}`),
+      loadCatalog(),
+    ])
+    const result = configuration.data
     if (version === loadVersion && domain === selectedDomain.value) {
-      ontology.value = mapped(result);await loadDomainRelations()
+      ontology.value = mapped(result)
+      await loadDomainRelations()
+      if (version !== loadVersion || domain !== selectedDomain.value) return
       const jobs=(await api.get(`/ontology/configurations/${domain}/cross-source-analysis`)).data.items||[]
       if(version!==loadVersion||domain!==selectedDomain.value)return
       crossJobs.value=Object.fromEntries(jobs.map((job:any)=>[pairKey(job.datasource_id,job.peer_datasource_id),job]));void pollCross()
     }
-  } catch (reason: any) { error.value = reason.response?.data?.detail || '无法读取本体配置' }
+  } catch (reason: any) {
+    if (version === loadVersion) error.value = reason.response?.data?.detail || '无法读取本体配置'
+  } finally {
+    if (version === loadVersion) loadingRelations.value = false
+  }
 }
 async function load() {
-  try { await loadDomains(); await loadDomain() }
+  initializing.value = true
+  backToList()
+  domains.value = []
+  try { await loadDomains() }
   catch (reason: any) { error.value = reason.response?.data?.detail || '无法读取业务域' }
+  finally { initializing.value=false }
 }
 function openCreate() {
   newDomain.value = { name: '', domain: '' }
@@ -317,10 +459,9 @@ async function createDomain() {
   createError.value = ''
   try {
     await api.post('/ontology/domains', { name, domain })
-    selectedDomain.value = domain
     createVisible.value = false
     await load()
-    message.value = '业务域已创建，请配置对象与关联关系。'
+    message.value = `业务域「${name}」已创建，点击业务域即可进入工作区。`
   } catch (reason: any) { createError.value = reason.response?.data?.detail || '创建业务域失败' }
   finally { creating.value = false }
 }
@@ -358,6 +499,7 @@ async function saveConfiguration(value: any) {
     ontology.value = mapped(result)
   }
   await loadDomains()
+  if (domain !== selectedDomain.value) return
   await loadDomainRelations()
   message.value = '本体配置已保存，新查询立即使用；已开始的查询保留原配置。'
 }
@@ -409,107 +551,184 @@ async function deleteRelation() {
   if(!error.value)deletingRelation.value=null
 }
 onMounted(load)
-onUnmounted(() => { if (crossTimer) clearTimeout(crossTimer) })
+onUnmounted(() => {
+  ++loadVersion
+  ++summaryRequest
+  if (crossTimer) clearTimeout(crossTimer)
+})
 </script>
 
 <template>
-  <div class="page management-page ontology-page">
-    <div class="page-header">
-      <h1>本体工作室</h1>
-      <div class="header-actions">
-        <t-button theme="primary" :disabled="saving" @click="openCreate">新建业务域</t-button>
+  <div class="page management-page resource-page ontology-page">
+    <header class="studio-header">
+      <div class="studio-title">
+        <template v-if="selectedDomain">
+          <button type="button" class="domain-back" aria-label="返回业务域列表" :disabled="busy" @click="backToList">
+            <ChevronLeftIcon aria-hidden="true" /><span>业务域</span>
+          </button>
+          <span class="domain-divider" aria-hidden="true">/</span>
+        </template>
+        <h1>
+          <ResourceSwitcher v-if="activeItem" label="业务域" :items="directoryItems" :active-key="selectedDomain"
+                            :groups="['已配置','待配置']" :disabled="busy" @select="selectDomain($event.key)" />
+          <template v-else>业务域</template>
+        </h1>
+        <span v-if="activeItem" class="entry-status" :class="activeItem.configured ? 'success' : 'muted'">{{ activeItem.group }}</span>
       </div>
+      <div class="studio-actions">
+        <t-button v-if="ontology && (boundSources.length || mappedObjectCount)" variant="outline"
+                  aria-haspopup="dialog" :aria-expanded="showModelDetails" @click="showModelDetails=true">
+          <template #icon><LayersIcon /></template>建模详情
+        </t-button>
+        <t-button v-if="!selectedDomain && mayCreate" theme="primary" :disabled="busy" @click="openCreate">
+          <template #icon><AddIcon /></template>新建业务域
+        </t-button>
+      </div>
+    </header>
+    <t-alert v-if="error" theme="error" :message="names.text(error)" />
+    <t-alert v-if="message" theme="success" :message="message" closable @close="message = ''" />
+    <KeepAlive v-if="!initializing && domains.length">
+      <DomainDirectory v-if="!selectedDomain" :items="directoryItems" :disabled="busy"
+                       :can-rename="mayRename" :can-delete="mayDelete"
+                       @select="selectDomain" @rename="openRename" @delete="openDeleteDomain" />
+    </KeepAlive>
+    <div v-if="initializing || (!ontology && (selectedDomain || (!domains.length && error)))" class="studio-panel domain-loading">
+      <t-loading v-if="!error" text="正在读取业务域…" />
+      <t-button v-else variant="text" theme="primary" @click="activeItem ? loadDomain() : load()">重新加载业务域</t-button>
     </div>
-    <t-alert v-if="error" theme="error" :message="error" style="margin-bottom:16px" />
-    <t-alert v-if="message" theme="success" :message="message" closable @close="message = ''" style="margin-bottom:16px" />
-    <div v-if="domains.length" class="domain-bar">
-      <nav aria-label="业务域" class="domain-switcher">
-        <button v-for="item in domains" :key="item.domain" type="button"
-                :aria-current="item.domain === selectedDomain ? 'true' : undefined" :disabled="saving"
-                @click="selectDomain(item.domain)">{{ item.name }}</button>
-      </nav>
-      <t-button v-if="hasRole('admin') && ontology" theme="danger" variant="text" :disabled="saving" @click="openDeleteDomain">删除业务域</t-button>
+    <div v-else-if="!domains.length" class="studio-panel domain-start">
+      <template v-if="mayCreate">
+        <RelationIcon/>
+        <h2>创建第一个业务域</h2>
+        <p>添加数据源并绑定知识库，让问数使用这个业务域的表、关联关系和业务口径。</p>
+        <t-button theme="primary" @click="openCreate">创建业务域</t-button>
+      </template>
+      <p v-else>暂无可管理的业务域。</p>
     </div>
-    <template v-if="ontology">
-      <section class="domain-summary">
-        <div class="domain-heading"><span>当前业务域 <strong>{{ ontology.name }}</strong></span><t-tag variant="light" :theme="ontology.objects.length ? 'success' : 'default'">{{ ontology.objects.length ? '已配置' : '待配置' }}</t-tag></div>
-        <div class="ontology-stats"><span>表映射 <b>{{ ontology.objects.length }}</b></span><span>已生效跨库关系 <b>{{ reviewCounts.accepted || 0 }}</b></span></div>
-      </section>
-      <section class="source-package-panel">
-        <div class="section-heading"><h2 class="panel-title">已绑定数据源</h2><t-button variant="outline" :disabled="saving" @click="openSourcePicker">＋ 添加数据源</t-button></div>
-        <div v-if="boundSources.length" class="ontology-table-wrap">
-          <table class="ontology-table source-table" aria-label="已绑定数据源">
-            <thead><tr><th scope="col">数据源</th><th scope="col">对象数</th><th scope="col">关系数</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
-            <tbody>
-              <tr v-for="source in boundSources" :key="source.id" class="package-row">
-                <th scope="row"><div class="package-source"><DatabaseIcon :type="source.type" /><strong>{{ source.name }}</strong></div></th>
-                <td>{{ sourcePackages[source.id]?.object_count || 0 }}</td>
-                <td>{{ sourcePackages[source.id]?.relation_count || 0 }}</td>
-                <td><span class="table-status" :class="{ ready: ['ready', 'ready_with_pending'].includes(sourcePackages[source.id]?.status) }">{{ ['ready', 'ready_with_pending'].includes(sourcePackages[source.id]?.status) ? '已完成' : sourcePackages[source.id]?.status === 'stale' ? '需更新' : '尚未完成建模' }}</span></td>
-                <td><t-button size="small" variant="text" theme="danger" :disabled="saving" @click="unbindingSource=source">解除绑定</t-button></td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <div v-else class="empty-hint">尚未添加数据源，点击“＋ 添加数据源”选择。</div>
-      </section>
-      <section class="model-panel">
-        <div class="section-heading">
-          <div>
-            <h2 class="panel-title">数据源之间的关联</h2>
-            <p class="association-hint">数据源关联用于跨数据源联合查询。未配置关联时，单数据源查询仍可正常使用。</p>
+    <section v-else-if="ontology && selectedDomain" class="studio-panel" :class="{ 'binding-panel':tab==='bindings' }" :aria-label="ontology.name">
+      <div class="studio-tabs" role="group" aria-label="业务域配置">
+        <button type="button" :aria-pressed="tab==='bindings'" @click="tab='bindings'">绑定资源</button>
+        <button type="button" :aria-pressed="tab==='pairs'" @click="tab='pairs'">跨源关联</button>
+      </div>
+      <div v-show="tab==='bindings'" class="source-package-panel">
+        <DomainBindings :source-count="boundSources.length" :knowledge-count="knowledge?.count ?? 0">
+          <template #sources>
+            <section class="sources binding-group" aria-label="已绑定数据源">
+              <header class="binding-heading">
+                <h3>数据源</h3><span class="count">{{ boundSources.length }}</span>
+                <t-button v-if="hasRole('data_steward','admin')" size="small"
+                          variant="text" theme="primary" aria-label="＋ 添加数据源" :disabled="saving" @click="openSourcePicker">
+                  <template #icon><AddIcon aria-hidden="true" /></template>添加
+                </t-button>
+              </header>
+              <ul v-if="boundSources.length" class="binding-stack">
+                <li v-for="source in boundSources" :key="source.id" class="package-row">
+                  <DomainBindingNode :title="source.name"
+                    :meta="[source.type, modelingStatus(source.id)].filter(Boolean).join(' · ')"
+                    :details="{'数据库类型':source.type || '—', '对象数':sourcePackages[source.id]?.object_count ?? '—',
+                              '关系数':sourcePackages[source.id]?.relation_count ?? '—', '状态':modelingStatus(source.id)}">
+                    <DatabaseIcon :type="source.type" />
+                    <template #actions="{ close }">
+                      <t-button variant="text" theme="danger" :disabled="saving" @click="close(); unbindingSource=source">解除绑定</t-button>
+                    </template>
+                  </DomainBindingNode>
+                </li>
+              </ul>
+              <div v-else class="binding-stack"><p class="binding-empty">还没有添加数据源</p></div>
+            </section>
+          </template>
+          <template #knowledge>
+            <DomainKnowledge ref="knowledge" :key="selectedDomain" :domain="selectedDomain" :name="ontology.name"
+                             :manage="hasRole('data_steward','admin')" @saved="refreshSummary" />
+          </template>
+        </DomainBindings>
+      </div>
+      <section v-if="tab==='pairs'" class="model-panel" :key="selectedPair?.key">
+        <div v-if="loadingRelations" class="domain-loading"><t-loading text="正在读取跨源关联…" /></div>
+        <template v-else-if="!selectedPair">
+          <header class="section-heading">
+            <h3>数据源之间的关联</h3>
+            <t-button v-if="sourcePairs.length || boundSources.length > 1"
+                      theme="primary" :disabled="!pairLeftOptions.length || saving || !!startingPair" @click="openPairPicker">
+              <template #icon><AddIcon /></template>新增关联
+            </t-button>
+          </header>
+          <ul v-if="sourcePairs.length" class="bound-list" aria-label="数据源之间的关联">
+            <li v-for="pair in sourcePairs" :key="pair.key" class="source-pair-card">
+              <div class="pair-info">
+                <LinkIcon aria-hidden="true" />
+                <div>
+                  <strong>{{ pair.left.name }} <span aria-hidden="true">⇄</span> {{ pair.right.name }}</strong>
+                  <span class="table-status" :class="{ running: !terminalJob(pair.job), failed: pair.job?.status === 'failed',
+                    pending: terminalJob(pair.job) && pair.counts.pending && pair.job?.status !== 'failed',
+                    ready: terminalJob(pair.job) && !pair.counts.pending && pair.rows.length && pair.job?.status !== 'failed' }">{{ pairState(pair) }}</span>
+                </div>
+              </div>
+              <div class="binding-actions">
+                <t-button v-if="pair.job" theme="primary" variant="text" @click="openProgress(pair)">查看进度</t-button>
+                <t-button variant="outline" @click="openPair(pair)">
+                  <template #icon><ChevronRightIcon aria-hidden="true"/></template>查看关联关系
+                </t-button>
+              </div>
+            </li>
+          </ul>
+          <p v-else class="empty-list">{{ crossSources.length < 2 ? '至少两个数据源完成建模后，才能配置跨源关联。' : '尚未配置跨源关联，仍可单独查询各数据源。' }}</p>
+        </template>
+        <div v-else class="pair-detail management-controls">
+          <div class="pair-heading">
+            <t-button variant="text" aria-label="返回跨源关联" title="返回跨源关联" @click="selectedPairKey=''">
+              <template #icon><ChevronLeftIcon/></template>返回
+            </t-button>
+            <h3>{{ selectedPair.left.name }} ⇄ {{ selectedPair.right.name }}</h3>
+            <span class="table-status" :class="{running:!terminalJob(selectedPair.job)}">{{ pairState(selectedPair) }}</span>
           </div>
-          <t-button theme="primary" :disabled="!pairLeftOptions.length || saving || !!startingPair" @click="openPairPicker">新增关联</t-button>
-        </div>
-        <div v-if="sourcePairs.length" class="ontology-table-wrap">
-          <table class="ontology-table association-table" aria-label="数据源之间的关联">
-            <thead><tr><th scope="col">关联数据源</th><th scope="col">已生效</th><th scope="col">待审核</th><th scope="col">已停用</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
-            <tbody v-for="pair in sourcePairs" :key="pair.key" class="source-pair-card">
-              <tr>
-                <th scope="row">
-                  <span class="pair-endpoints"><strong>{{ pair.left.name }}</strong><span aria-hidden="true">↔</span><strong>{{ pair.right.name }}</strong></span>
-                </th>
-                <td>{{ pair.counts.accepted }}</td>
-                <td>{{ pair.counts.pending }}</td>
-                <td>{{ pair.counts.disabled }}</td>
-                <td><span class="table-status" :class="{ running: !terminalJob(pair.job), failed: pair.job?.status === 'failed', pending: terminalJob(pair.job) && pair.counts.pending && pair.job?.status !== 'failed', ready: terminalJob(pair.job) && !pair.counts.pending && pair.rows.length && pair.job?.status !== 'failed' }">{{ pairState(pair) }}</span></td>
-                <td><t-button theme="primary" variant="text" size="small" @click="openPair(pair)">查看关联关系</t-button><t-button v-if="pair.job" variant="text" theme="primary" size="small" @click="openProgress(pair)">查看进度</t-button></td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <div v-else class="empty-hint association-empty">
-          <strong>暂无数据源关联</strong>
-          <p>{{ crossSources.length < 2 ? '绑定至少两个已建模的数据源后，即可新增关联。' : '点击「新增关联」选择两个数据源。' }}</p>
+          <div class="pair-toolbar">
+            <t-button theme="primary" :disabled="saving || !terminalJob(selectedPair.job)" @click="openRelation()">添加关联关系</t-button>
+            <t-button variant="outline" :loading="startingPair===selectedPair.key" :disabled="!canAnalyze(selectedPair)"
+                      @click="requestAnalysis(selectedPair)">AI构建关联关系</t-button>
+            <t-button v-if="selectedPair.job?.details?.checkpoint_ref && (selectedPair.job?.status === 'failed' ||
+                       (selectedPair.job?.status === 'completed_with_pending' && (selectedPair.job?.details?.technical_incomplete ||
+                       selectedPair.job?.details?.research_pending)))"
+                      variant="outline" :loading="startingPair===selectedPair.key" :disabled="!canAnalyze(selectedPair)"
+                      @click="resumeCrossAnalysis(selectedPair)">继续上次分析</t-button>
+            <t-button v-if="!terminalJob(selectedPair.job)" theme="danger" :loading="cancellingPair===selectedPair.key || selectedPair.job.status==='cancelling'"
+                      :disabled="!canCancel(selectedPair)" @click="cancelCrossAnalysis(selectedPair)">
+              {{ selectedPair.job.phase==='publishing' ? '正在发布结果' : selectedPair.job.status==='cancelling' ? '正在取消' : '取消任务' }}
+            </t-button>
+          </div>
+            <div v-if="!terminalJob(selectedPair.job)" class="pair-job-info">
+              <p>{{ crossMessage(selectedPair.job) }} <t-button variant="text" theme="primary" size="small" @click="openProgress(selectedPair)">查看进度</t-button></p>
+            </div>
+            <t-alert v-else-if="selectedPair.job?.details?.technical_incomplete || selectedPair.job?.details?.research_pending" theme="warning" :message="selectedPair.job?.details?.relationships_updated ? '已发布本轮确认的关联，未完成范围可续跑。' : '部分范围未完成，原生效关系保留。'" />
+            <t-alert v-else-if="selectedPair.job?.error" theme="error" :message="names.text(selectedPair.job.error)" />
+            <p v-else-if="selectedPair.job?.completed_at" class="pair-job-info">最近分析 <time :datetime="selectedPair.job.completed_at">{{ new Date(selectedPair.job.completed_at).toLocaleString() }}</time></p>
+            <t-tabs v-model="relationFilter"><t-tab-panel value="all" :label="`全部 ${pairRows.length}`" /><t-tab-panel value="accepted" :label="`已生效 ${pairCounts.accepted||0}`" /><t-tab-panel value="pending" :label="`待审核 ${pairCounts.pending||0}`" /><t-tab-panel value="disabled" :label="`已停用 ${pairCounts.disabled||0}`" /></t-tabs>
+            <t-button v-if="selectedPair.job && terminalJob(selectedPair.job)" variant="text" theme="primary" size="small" @click="openProgress(selectedPair)">查看进度</t-button>
+            <div class="relation-list"><RelationshipCard v-for="{relation,id,status,decision_reason} in pagedRelations" :key="id" :source-table="objectOf(relation.from)?.table||names.display(relation.from)" :target-table="objectOf(relation.to)?.table||names.display(relation.to)" :source-fields="relationColumns(relation,'source')" :target-fields="relationColumns(relation,'target')" :source-label="sourceLabel(relation.from)" :target-label="sourceLabel(relation.to)" :cardinality="relation.cardinality" :status="status" :reason="names.text(decision_reason)" :condition="names.display(relation.condition)" :optional="relation.optional" :busy="saving||!terminalJob(selectedPair.job)" @edit="editReviewRelation({id,status,relation})" @decision="action=>action==='disable'?deletingRelation=relation:reviewRelation({id,status,relation},action)" /><div v-if="!visibleRelations.length" class="empty-list">{{ pairRows.length ? '当前状态下没有关联关系。' : '暂无表间关联，可点击「添加关联关系」手动添加。' }}</div></div>
+            <t-pagination v-if="visibleRelations.length > 20" v-model="relationPage" :total="visibleRelations.length" :page-size="20" />
         </div>
       </section>
-    </template>
-    <div v-else class="empty-hint">请选择或新建业务域。</div>
-    <t-drawer :close-btn="true" :visible="pairDrawerVisible && !!selectedPair" :header="`${selectedPair?.left.name||''} ↔ ${selectedPair?.right.name||''} · 关联关系`" :footer="false" size="min(1040px, 96vw)" :close-on-esc-keydown="true" @close="pairDrawerVisible=false">
-      <div v-if="selectedPair" class="drawer-body management-controls">
-        <t-alert v-if="error" theme="error" :message="names.text(error)" />
-        <div class="drawer-toolbar"><t-button theme="primary" :disabled="saving||!terminalJob(selectedPair.job)" @click="openRelation()">添加关联关系</t-button><t-button variant="outline" :loading="startingPair===selectedPair.key" :disabled="!canAnalyze(selectedPair)" @click="requestAnalysis(selectedPair)">更新关联关系</t-button><t-button v-if="selectedPair.job?.details?.checkpoint_ref && (selectedPair.job?.status === 'failed' || (selectedPair.job?.status === 'completed_with_pending' && (selectedPair.job?.details?.technical_incomplete || selectedPair.job?.details?.research_pending)))" variant="outline" :loading="startingPair===selectedPair.key" :disabled="!canAnalyze(selectedPair)" @click="resumeCrossAnalysis(selectedPair)">继续上次分析</t-button><t-button v-if="!terminalJob(selectedPair.job)" theme="danger" :loading="cancellingPair===selectedPair.key||selectedPair.job.status==='cancelling'" :disabled="!canCancel(selectedPair)" @click="cancelCrossAnalysis(selectedPair)">{{selectedPair.job.phase==='publishing'?'正在发布结果':selectedPair.job.status==='cancelling'?'正在取消':'取消任务'}}</t-button></div>
-        <div v-if="!terminalJob(selectedPair.job)" class="pair-job-info">
-          <t-progress :percentage="selectedPair.job.progress || 0" size="small" />
-          <p>{{ crossMessage(selectedPair.job) }} <t-button variant="text" theme="primary" size="small" @click="openProgress(selectedPair)">查看进度</t-button></p>
-        </div>
-        <t-alert v-else-if="selectedPair.job?.details?.technical_incomplete || selectedPair.job?.details?.research_pending" theme="warning" :message="selectedPair.job?.details?.relationships_updated ? '已发布本轮确认的关联，未完成范围可续跑。' : '部分范围未完成，原生效关系保留。'" />
-        <t-alert v-else-if="selectedPair.job?.error" theme="error" :message="names.text(selectedPair.job.error)" />
-        <p v-else-if="selectedPair.job?.completed_at" class="pair-job-info">最近分析 <time :datetime="selectedPair.job.completed_at">{{ new Date(selectedPair.job.completed_at).toLocaleString() }}</time></p>
-        <t-tabs v-model="relationFilter"><t-tab-panel value="all" :label="`全部 ${pairRows.length}`" /><t-tab-panel value="accepted" :label="`已生效 ${pairCounts.accepted||0}`" /><t-tab-panel value="pending" :label="`待审核 ${pairCounts.pending||0}`" /><t-tab-panel value="disabled" :label="`已停用 ${pairCounts.disabled||0}`" /></t-tabs>
-        <t-button v-if="selectedPair.job && terminalJob(selectedPair.job)" variant="text" theme="primary" size="small" @click="openProgress(selectedPair)">查看进度</t-button>
-        <div class="relation-list"><RelationshipCard v-for="{relation,id,status,decision_reason} in pagedRelations" :key="id" :source-table="objectOf(relation.from)?.table||names.display(relation.from)" :target-table="objectOf(relation.to)?.table||names.display(relation.to)" :source-fields="relationColumns(relation,'source')" :target-fields="relationColumns(relation,'target')" :source-label="sourceLabel(relation.from)" :target-label="sourceLabel(relation.to)" :cardinality="relation.cardinality" :status="status" :reason="names.text(decision_reason)" :condition="names.display(relation.condition)" :optional="relation.optional" :busy="saving||!terminalJob(selectedPair.job)" @edit="editReviewRelation({id,status,relation})" @decision="action=>action==='disable'?deletingRelation=relation:reviewRelation({id,status,relation},action)" /><div v-if="!visibleRelations.length" class="empty-list">{{ pairRows.length ? '当前状态下没有关联关系。' : '暂无表间关联，可点击「添加关联关系」手动添加。' }}</div></div>
-        <t-pagination v-if="visibleRelations.length > 20" v-model="relationPage" :total="visibleRelations.length" :page-size="20" />
-      </div>
-    </t-drawer>
-    <t-dialog :visible="!!analysisConfirmation" header="确认重新分析关联关系" :confirm-btn="{content:'确认分析',loading:!!startingPair}" :cancel-btn="{disabled:!!startingPair}" :close-btn="!startingPair" :close-on-overlay-click="!startingPair" :close-on-esc-keydown="!startingPair" @confirm="analyzeCrossSource(analysisConfirmation.left.id,analysisConfirmation.right.id)" @close="analysisConfirmation=null" @cancel="analysisConfirmation=null">
+    </section>
+    <t-dialog v-model:visible="showModelDetails" header="建模详情" :footer="false" width="min(540px,94vw)">
+      <section id="model-details" class="model-details" aria-label="建模详情">
+        <p>{{ mappedObjectCount }} 个表映射<template v-if="sourcePairs.length || reviewCounts.accepted"> · {{ reviewCounts.accepted || 0 }} 条已生效跨源关系</template></p>
+        <dl v-if="boundSources.length">
+          <div v-for="source in boundSources" :key="source.id">
+            <dt>{{ source.name }}</dt>
+            <dd>{{ sourcePackages[source.id]?.object_count ?? '—' }} 个对象</dd>
+            <dd>{{ sourcePackages[source.id]?.relation_count ?? '—' }} 条关系</dd>
+          </div>
+        </dl>
+      </section>
+    </t-dialog>
+    <t-dialog :visible="!!analysisConfirmation" header="确认使用 AI 构建关联关系" :confirm-btn="{content:'确认分析',loading:!!startingPair}" :cancel-btn="{disabled:!!startingPair}" :close-btn="!startingPair" :close-on-overlay-click="!startingPair" :close-on-esc-keydown="!startingPair" @confirm="analyzeCrossSource(analysisConfirmation.left.id,analysisConfirmation.right.id)" @close="analysisConfirmation=null" @cancel="analysisConfirmation=null">
       <p>将按两个数据源各自的选表范围分析“{{analysisConfirmation?.left.name}}”与“{{analysisConfirmation?.right.name}}”之间的关联。分析可能需要几分钟并消耗模型额度。</p><p>分析期间可取消，原有已生效关系保持可用。已确认的结果会发布，未完成范围可续跑。</p><t-alert v-if="error" theme="error" :message="error" />
     </t-dialog>
     <t-dialog v-model:visible="pairPickerVisible" header="新增库间关联" :footer="false" width="520px" :close-on-overlay-click="!startingPair" :close-btn="!startingPair">
-      <div class="domain-form management-controls"><p>选择当前业务域已绑定的两个数据源进行关联分析，结果在对应卡片中查看。</p><t-alert v-if="error" theme="error" :message="error" />
+      <div class="domain-form management-controls"><p>选择当前业务域已绑定的两个数据源进行关联分析，结果在跨源关联中查看。</p><t-alert v-if="error" theme="error" :message="error" />
         <label>数据源 A<t-select v-model="crossLeft" filterable :disabled="!!startingPair" :options="pairLeftOptions.map(source=>({value:source.id,label:source.name}))" @change="crossRight = ''" /></label>
         <label>数据源 B<t-select v-model="crossRight" filterable :disabled="!!startingPair || !crossLeft" :options="pairRightOptions.map(source=>({value:source.id,label:source.name}))" /></label>
-        <div class="dialog-actions"><t-button :disabled="!!startingPair" @click="pairPickerVisible=false">取消</t-button><t-button theme="primary" :loading="!!startingPair" :disabled="!canAddPair" @click="analyzeCrossSource()">开始分析</t-button></div>
+        <div class="dialog-actions"><t-button :disabled="!!startingPair" @click="pairPickerVisible=false">取消</t-button><t-button theme="primary" :loading="!!startingPair" :disabled="!canAddPair" @click="analyzeCrossSource()">AI构建关联关系</t-button></div>
       </div>
     </t-dialog>
     <t-dialog :visible="!!unbindingSource" header="解除数据源绑定" :confirm-btn="{content:'解除绑定',theme:'danger',loading:saving}" :cancel-btn="{disabled:saving}" :close-btn="!saving" :close-on-overlay-click="!saving" @confirm="unbindSource" @close="unbindingSource=null" @cancel="unbindingSource=null">
@@ -525,6 +744,23 @@ onUnmounted(() => { if (crossTimer) clearTimeout(crossTimer) })
     </t-dialog>
     <DeleteResourceDialog kind="业务域" :name="deletingDomain?.name || ''" :busy="deletionBusy"
                           :error="deletionError" @confirm="deleteDomain" @cancel="deletingDomain = null" />
+    <t-dialog :visible="!!renamingDomain" header="修改业务域名称" width="min(440px, 94vw)" :footer="false"
+              :close-on-overlay-click="!saving" :close-btn="!saving" :close-on-esc-keydown="!saving"
+              destroy-on-close @opened="renameInput?.focus()" @close="renamingDomain = null">
+      <div class="domain-form management-controls">
+        <label>业务域名称
+          <t-input ref="renameInput" v-model="renameValue" placeholder="填写业务域名称"
+                   :maxlength="200" :disabled="saving" @change="renameError = ''" @enter="renameDomain"
+                   :status="!renameValue.trim() || renameError ? 'error' : 'default'"
+                   :tips="!renameValue.trim() ? '请输入业务域名称' : renameError" />
+          <small class="domain-key">业务域标识 {{ renamingDomain?.domain }}</small>
+        </label>
+        <div class="dialog-actions">
+          <t-button variant="outline" :disabled="saving" @click="renamingDomain = null">取消</t-button>
+          <t-button theme="primary" :loading="saving" :disabled="!canSaveName" @click="renameDomain">保存</t-button>
+        </div>
+      </div>
+    </t-dialog>
     <t-dialog v-model:visible="createVisible" header="新建业务域" :footer="false" width="520px">
       <div class="domain-form management-controls">
         <label>业务域名称<t-input v-model="newDomain.name" placeholder="填写业务域名称" :maxlength="200" /></label>
@@ -563,61 +799,116 @@ onUnmounted(() => { if (crossTimer) clearTimeout(crossTimer) })
 </template>
 
 <style scoped>
-.drawer-body{padding:4px 8px 20px}.drawer-toolbar{display:flex;gap:10px;margin-bottom:18px;flex-wrap:wrap}.drawer-body .relation-list{display:flex;flex-direction:column;margin:0 0 18px;padding:0}.empty-list{text-align:center;color:var(--semora-muted);padding:55px 20px}
-.field-mapping-row{display:grid;grid-template-columns:minmax(0,1fr) 20px minmax(0,1fr) auto;align-items:end;gap:12px}.field-mapping-row>span{align-self:center;text-align:center}.generated-condition{padding:12px;border:1px solid var(--semora-line);border-radius:8px;background:var(--semora-page)}.generated-condition small{display:block;margin-bottom:8px}.generated-condition code{font-size:12px;overflow-wrap:anywhere}
-.pair-drawer-toolbar{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:20px}.pair-drawer-toolbar p{font-size:13px;color:var(--semora-muted)}.pair-drawer-toolbar>div{display:flex;gap:10px}
-.section-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;flex-wrap:wrap}.section-heading .panel-title{padding:0;border:0;font-size:16px}
-.header-actions{display:flex;gap:10px;align-items:center}.domain-summary{display:flex;justify-content:space-between;align-items:center;gap:20px;margin-bottom:22px;background:#edf4fb;border-radius:6px;padding:12px 16px}.domain-heading{display:flex;align-items:center;gap:12px}.domain-heading strong{font-size:18px}.domain-heading small{display:block;color:var(--semora-muted);margin-top:6px}.ontology-stats{display:flex;gap:18px;font-size:13px}.ontology-stats span{color:var(--semora-muted)}.ontology-stats b{color:var(--semora-ink);margin-left:8px}.source-package-panel{margin-bottom:20px;overflow:hidden}.package-list{display:grid}.cross-analysis small,.cross-candidates small{display:block;color:var(--semora-muted);margin-top:5px}.cross-analysis{display:flex;gap:12px;align-items:center;padding:18px;border-top:1px solid var(--semora-line);background:var(--semora-page)}.cross-analysis>div{flex:1}.cross-candidates{display:grid;gap:1px;background:var(--semora-line)}.cross-candidates article{display:flex;align-items:center;gap:8px;padding:12px 18px;background:var(--semora-surface)}.cross-candidates article>div{flex:1}.model-panel{overflow:hidden;margin-bottom:20px}.relation-list{display:grid;gap:16px;padding:18px}.relation-header{display:flex;justify-content:space-between;align-items:center;gap:12px}.relation-header small{display:block;margin-top:5px;color:var(--semora-muted);overflow-wrap:anywhere}.relation-actions{display:flex;flex:none}.relation-path{display:grid;grid-template-columns:minmax(0,1fr) 120px minmax(0,1fr);align-items:center;gap:16px;margin:18px 0}.table-node{background:var(--semora-page);border:1px solid var(--semora-line);border-radius:8px;padding:14px;overflow-wrap:anywhere}.table-node small{display:block;color:var(--semora-muted);margin-top:8px}.relation-link{display:flex;flex-direction:column;align-items:center;gap:6px;color:var(--semora-green)}.relation-link small{color:var(--semora-muted)}.relation-condition{display:flex;gap:10px;align-items:flex-start;flex-wrap:wrap;font-size:12px}.relation-condition>span{color:var(--semora-muted)}.relation-condition code{overflow-wrap:anywhere;flex:1;min-width:0}.domain-form,.relation-form{display:flex;flex-direction:column;gap:20px;padding-top:6px}.domain-form label,.relation-form label{display:flex;flex-direction:column;gap:8px;min-width:0}.domain-form small,.relation-form small{color:var(--semora-muted);line-height:1.6}.form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}.dialog-actions{display:flex;justify-content:flex-end;gap:10px}.empty-hint{padding:30px;text-align:center;color:var(--semora-muted)}
-@media(max-width:800px){.header-actions,.cross-analysis{flex-wrap:wrap}.page-header{flex-wrap:wrap;gap:16px}.relation-path{grid-template-columns:1fr}.relation-link svg{transform:rotate(90deg)}.form-grid{grid-template-columns:1fr}.relation-header{align-items:flex-start}}
-.package-source { display: flex; align-items: center; gap: 10px; min-width: 0; overflow-wrap: anywhere; }
-.ontology-page {
-  max-width: 1540px;
-  padding-inline: clamp(24px, 2.5vw, 40px);
-  font-family: Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
-  --management-blue: #0c52a4;
+.domain-back {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  padding: 5px 0;
+  border: 0;
+  background: transparent;
+  color: var(--semora-muted);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
 }
-.ontology-page > .page-header { margin-bottom: 30px; }
-.ontology-page > .page-header h1 { margin: 0; font-size: 30px; }
-.ontology-page :deep(.t-button) { font-family: inherit; }
-.domain-bar { display: flex; align-items: center; gap: 16px; border-bottom: 1px solid var(--semora-line); margin-bottom: 32px; }
-.domain-switcher { display: flex; flex: 1; gap: 22px; overflow-x: auto; }
-.domain-switcher button { border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--semora-muted); padding: 10px 10px 12px; cursor: pointer; white-space: nowrap; font-size: 16px; }
-.domain-switcher button[aria-current] { border-color: var(--management-blue); color: var(--management-blue); font-weight: 650; }
-.domain-switcher button:hover { color: var(--management-blue); }
-.domain-switcher button:disabled { cursor: not-allowed; }
-.domain-heading { font-size: 15px; color: #415268; overflow-wrap: anywhere; }
-.domain-heading strong { font-size: 16px; color: var(--semora-ink); margin-left: 7px; }
-.domain-summary { background: #e8eef5; justify-content: flex-start; padding: 13px 22px; min-height: 62px; margin-bottom: 27px; flex-wrap: wrap; }
-.ontology-stats { gap: 22px; font-size: 15px; flex-wrap: wrap; }
-.ontology-stats > span { border-inline-start: 1px solid #bac6d4; padding-inline-start: 22px; }
-.section-heading .panel-title { margin: 0; font-size: 22px; }
-.source-package-panel { margin-bottom: 28px; }
-.ontology-table-wrap { overflow-x: auto; border-radius: 6px 6px 0 0; }
-.ontology-table { width: 100%; border-collapse: collapse; font-size: 15px; min-width: 580px; }
-.ontology-table :is(th, td) { padding: 12px 20px; text-align: left; overflow-wrap: anywhere; }
-.ontology-table thead th { background: #e6ebf0; color: #253244; font-size: 15px; font-weight: 650; white-space: nowrap; padding-block: 11px; }
-.ontology-table tbody tr { border-bottom: 1px solid var(--semora-line); }
-.ontology-table tbody tr:hover { background: #f7faff; }
-.ontology-table tbody td { font-variant-numeric: tabular-nums; }
-.ontology-table :is(th, td):last-child { width: 14%; white-space: nowrap; }
-.source-table th:first-child { width: 33%; }
-.source-table th:nth-child(2), .source-table th:nth-child(3) { width: 18%; }
-.ontology-table :deep(.t-button--variant-text) { padding-inline: 0; font-size: 15px; }
-.table-status { display: inline-flex; align-items: center; gap: 8px; }
-.table-status::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #8c98a8; flex: none; }
-.table-status.ready::before { background: #2d9c53; }
-.table-status.pending::before { background: #e59427; }
-.table-status.running::before { background: #256bc5; }
-.table-status.failed::before { background: #c9353f; }
-.source-table .database-icon { --database-icon-size: 28px; }
-.association-table th:first-child { width: 27%; }
-.association-table th:nth-child(n+2):nth-child(-n+4) { width: 15%; }
-.pair-endpoints { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
-.pair-endpoints > span { color: var(--semora-muted); }
+.domain-back :deep(svg) { font-size: 19px; }
+.domain-back:is(:hover, :focus-visible) { color: var(--semora-green); }
+.domain-back:disabled { opacity: .55; cursor: wait; }
+.domain-key { overflow-wrap: anywhere; }
+.domain-divider { color: #acbbd1; font-size: 18px; }
+@container directory (max-width: 640px) {
+  .domain-back span, .domain-divider { display: none; }
+  .domain-back { padding: 7px; border-radius: 8px; background: #ebf2ff; color: var(--semora-green); }
+}
+.source-package-panel, .model-panel {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.binding-panel { max-height: clamp(495px, 48cqw, 660px); }
+.source-package-panel { container: bindings / inline-size; display: flex; flex-direction: column; }
+.source-package-panel > .binding-map { flex: 1 0 auto; }
+@container directory (max-width: 662px) {
+  .binding-panel { max-height: none; flex: 0 1 auto; min-height: 285px; }
+  .source-package-panel { flex-basis: auto; }
+}
+.model-panel { padding: 18px 24px; }
+.model-panel h3 { font-size: 15px; margin: 0; overflow-wrap: anywhere; }
+.section-heading, .source-pair-card, .pair-heading, .pair-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-bottom: 16px;
+}
+.section-heading, .source-pair-card { justify-content: space-between; }
+.source-pair-card { padding-top: 16px; border-top: 1px solid var(--semora-line); }
+.pair-info { display: flex; align-items: center; min-width: 0; gap: 12px; }
+.pair-info > svg {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  padding: 8px;
+  border-radius: 9px;
+  color: var(--semora-green);
+  background: #ebf2ff;
+}
+.pair-info > div { display: grid; gap: 4px; overflow-wrap: anywhere; }
+.pair-info strong { font-size: 14px; font-weight: 600; }
+.pair-info strong span { margin-inline: 4px; }
+.pair-detail .relation-list { display: flex; flex-direction: column; margin: 0 0 18px; padding: 0; }
+.empty-list { text-align: center; color: var(--semora-muted); padding: 55px 20px; }
+.domain-loading, .domain-start { display: flex; align-items: center; justify-content: center; }
+.domain-loading { padding: 40px 0; }
+
+.field-mapping-row{display:grid;grid-template-columns:minmax(0,1fr) 20px minmax(0,1fr) auto;align-items:end;gap:12px}.field-mapping-row>span{align-self:center;text-align:center}.generated-condition{padding:12px;border:1px solid var(--semora-line);border-radius:8px;background:var(--semora-page)}.generated-condition small{display:block;margin-bottom:8px}.generated-condition code{font-size:12px;overflow-wrap:anywhere}
+.domain-form,.relation-form{display:flex;flex-direction:column;gap:20px;padding-top:6px}.domain-form label,.relation-form label{display:flex;flex-direction:column;gap:8px;min-width:0}.domain-form small,.relation-form small{color:var(--semora-muted);line-height:1.6}.form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}.dialog-actions{display:flex;justify-content:flex-end;gap:10px}
 .pair-job-info { margin: 0 0 12px; color: var(--semora-muted); font-size: 13px; }
 .pair-job-info p { margin: 6px 0 0; }
-.association-empty { border-top: 1px solid var(--semora-line); text-align: left; padding: 18px 0; font-size: 13px; }
-.association-hint { margin: 5px 0 0; color: var(--semora-muted); font-size: 13px; line-height: 1.6; }
-.association-empty strong { color: var(--semora-ink); }
-.association-empty p { margin: 4px 0 0; }
+@media (max-width: 800px) { .form-grid { grid-template-columns: 1fr; } }
+
+.model-details {
+  max-height: 60vh;
+  overflow: auto;
+  font-size: 13px;
+  color: var(--semora-muted);
+  font-variant-numeric: tabular-nums;
+}
+.model-details p { margin: 0; font-weight: 580; color: var(--semora-ink); }
+.model-details dl { margin: 10px 0 0; }
+.model-details dl div {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) auto auto;
+  gap: 8px 18px;
+  padding: 12px 0;
+  border-top: 1px solid var(--semora-line);
+  overflow-wrap: anywhere;
+}
+.model-details dd { margin: 0; min-width: 6em; text-align: right; }
+.bound-list { margin: 0; padding: 0; list-style: none; }
+.table-status { display: inline-flex; align-items: center; gap: 6px; color: #60718a; font-size: 13px; }
+.table-status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; flex: none; background: currentColor; }
+.table-status.ready { color: #4c627d; }
+.table-status.ready::before { background: #12a378; }
+.table-status.pending { color: #ad630a; }
+.table-status.running { color: var(--semora-green); }
+.table-status.failed { color: #bc3245; }
+.domain-start { overflow: auto; text-align: center; padding: 56px 24px; }
+.domain-start > svg { font-size: 46px; color: var(--semora-green); }
+.domain-start p { color: #60718a; line-height: 1.8; margin: 12px auto 24px; max-width: 29em; }
+
+@container directory (max-width: 580px) {
+  .model-panel { padding: 14px; }
+  .source-pair-card .binding-actions { margin-left: auto; }
+}
+@media (max-width: 480px) {
+  .model-details dl div { grid-template-columns: auto auto; gap: 4px 8px; }
+  .model-details dt { grid-column: 1 / -1; }
+  .model-details dd { text-align: left; }
+  .field-mapping-row { grid-template-columns: minmax(0,1fr) minmax(0,1fr); }
+  .field-mapping-row > span { display: none; }
+}
 </style>

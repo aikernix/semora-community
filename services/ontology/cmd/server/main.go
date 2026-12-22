@@ -317,6 +317,7 @@ func main() {
 	mux.HandleFunc("/api/v1/ontology/source-packages", app.internal(app.sourcePackage))
 	mux.HandleFunc("/api/v1/ontology/cross-relations/append", app.internal(app.appendCrossRelations))
 	mux.HandleFunc("/api/v1/ontology/domains", app.internal(app.createDomain))
+	mux.HandleFunc("PATCH /api/v1/ontology/domains/{domain}", app.internal(app.renameDomain))
 	mux.HandleFunc("DELETE /api/v1/ontology/domains/{domain}", app.internal(func(w http.ResponseWriter, r *http.Request) {
 		deleteResource(w, r, app.store.deleteDomain, "domain")
 	}))

@@ -495,6 +495,9 @@ func (s *Store) updateSourcePackage(ctx context.Context, input sourcePackageUpda
 	if len(seenTables) != len(actual) {
 		return &validationError{issues: []ValidationIssue{{"sourcePackage", "数据源包未覆盖完整表结构"}}}
 	}
+	if err := verifyQuotedColumns(ctx, tx, sid, payload.Objects); err != nil {
+		return err
+	}
 	if issues := validateOntology(Ontology{Domain: "source", Name: "Source", Version: "current", DataSourceID: sid,
 		Objects: payload.Objects, Relations: payload.Relations, SourcePackageRefs: []SourcePackageRef{{DataSourceID: sid}}}); len(issues) > 0 {
 		return &validationError{issues: issues}
@@ -546,4 +549,36 @@ func (s *server) sourcePackage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jsonResponse(w, 200, map[string]string{"status": "updated"})
+}
+
+func verifyQuotedColumns(ctx context.Context, q packageReader, sid string, objects []ObjectClass) error {
+	columns := map[string][]map[string]string{}
+	for _, object := range objects {
+		id, _ := object.Metadata["sourceTableId"].(string)
+		for _, p := range object.Properties {
+			if !identifierPattern.MatchString(p.Column) {
+				columns[id] = append(columns[id], map[string]string{"name": p.Column})
+			}
+		}
+	}
+	if len(columns) == 0 {
+		return nil
+	}
+	raw, err := json.Marshal(columns)
+	if err != nil {
+		return err
+	}
+	var missing bool
+	err = q.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM jsonb_each($2::jsonb) AS expected
+		LEFT JOIN semora_meta.datasource_tables t ON t.datasource_id=$1 AND t.table_id=expected.key
+		WHERE (t.columns @> expected.value) IS NOT TRUE
+	)`, sid, string(raw)).Scan(&missing)
+	if err != nil {
+		return err
+	}
+	if missing {
+		return &validationError{issues: []ValidationIssue{{"sourcePackage", "物理列名与已扫描表结构不一致"}}}
+	}
+	return nil
 }

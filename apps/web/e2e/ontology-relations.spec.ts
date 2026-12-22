@@ -1,6 +1,13 @@
 import { test, expect, type Page } from '@playwright/test'
 
-async function studio(page: Page, openDrawer=true, jobs: any[] = []) {
+async function enterStudio(page: Page, name='关联演示') {
+  const directory = page.locator('.domain-directory')
+  await expect(directory).toBeVisible()
+  await expect(page.locator('.binding-map')).toBeHidden()
+  await directory.locator('.domain-row').filter({has:page.getByText(name,{exact:true})}).click()
+}
+
+async function studio(page: Page, openPair=true, jobs: any[] = []) {
   const configuration = {
     domain: 'fixture', name: '关联演示', version: '1.0.0',
     objects: [
@@ -65,22 +72,52 @@ async function studio(page: Page, openDrawer=true, jobs: any[] = []) {
     current.sourcePackageRefs=[{dataSourceId:'db'}];inactive.clear()
     await route.fulfill({json:current})
   })
+  await page.route('**/api/v1/ontology/drafts/fixture', route => route.fulfill({json:{domain:'fixture',knowledgeBaseIds:['kb']}}))
+  await page.route('**/api/v1/knowledge-bases', route => route.fulfill({json:[{id:'kb',name:'知识库',documents:3}]}))
   await page.goto('/ontology')
-  await expect(page.getByRole('heading', { name: '本体工作室' })).toBeVisible()
-  await expect(page.locator('.source-pair-card')).toHaveCount(1)
-  if(openDrawer){await page.getByRole('button',{name:'查看关联关系',exact:true}).click();await expect(page.locator('.relation-card')).toHaveCount(1)}
+  await enterStudio(page)
+  await expect(page.getByRole('button',{name:'切换业务域，当前为关联演示'})).toBeVisible()
+  await expect(page.locator('.package-row')).toHaveCount(2)
+  if(openPair || jobs.length){
+    await page.getByRole('button',{name:'跨源关联',exact:true}).click()
+    await expect(page.locator('.source-pair-card')).toHaveCount(1)
+  }
+  if(openPair){
+    await page.getByRole('button',{name:'查看关联关系',exact:true}).click()
+    await expect(page.locator('.relation-card')).toHaveCount(1)
+  }
   return { configuration, writes, reject: () => { rejectNext = true },
     seedPending:()=>inactive.set('uncertain',{id:'uncertain',status:'pending',relation:{...structuredClone(configuration.relations[0]),name:'uncertain',label:'待核查关系',cardinality:'unknown'}}) }
 }
 
 test('studio lists bound sources only and adds sources through the plus dialog', async ({ page }) => {
   await studio(page,false)
+  const details = page.getByRole('button',{name:'建模详情'})
+  await expect(details).toHaveAttribute('aria-expanded','false')
+  await expect(page.locator('#model-details')).toBeHidden()
+  await details.click()
+  await expect(page.locator('#model-details')).toContainText('2 个表映射')
+  await expect(page.locator('#model-details')).toContainText('1 个对象')
+  await expect(page.locator('#model-details')).toContainText('0 条关系')
+  await page.keyboard.press('Escape')
+  await expect(page.locator('#model-details')).toBeHidden()
+  await page.getByRole('button',{name:'切换业务域，当前为关联演示'}).click()
+  const search = page.getByPlaceholder('搜索业务域')
+  await search.fill('不存在的名称')
+  await expect(page.locator('.directory-empty')).toContainText('没有匹配的业务域')
   const packages = page.locator('.source-package-panel')
+  await expect(page.locator('.domain-item')).toHaveCount(0)
+  await expect(packages.locator('.package-row')).toHaveCount(2)
+  await search.clear()
+  await expect(page.locator('.domain-item')).toHaveCount(1)
+  await expect(page.locator('.domain-item[aria-current=true]')).toContainText('关联演示')
+  await page.locator('.domain-item[aria-current=true]').click()
+  await expect(search).toBeHidden()
+  await expect(packages).toBeVisible()
   await expect(packages.locator('.package-row')).toHaveCount(2)
   await expect(packages.locator('.package-row').first()).toContainText('演示库')
   await expect(packages.locator('.package-row').filter({ hasText: '可添加库' })).toHaveCount(0)
-  await expect(page.locator('.page-header').getByRole('button', { name: '新增关联', exact: true })).toHaveCount(0)
-  await expect(page.locator('.model-panel .section-heading').getByRole('button', { name: '新增关联', exact: true })).toBeVisible()
+  await expect(page.locator('.studio-header').getByRole('button', { name: '新增关联', exact: true })).toHaveCount(0)
   await packages.getByRole('button', { name: '＋ 添加数据源' }).click()
   const dialog = page.locator('.t-dialog:visible').filter({ hasText: '添加到当前业务域' })
   await dialog.locator('.t-select').click()
@@ -89,6 +126,8 @@ test('studio lists bound sources only and adds sources through the plus dialog',
   await dialog.getByRole('button', { name: '添加到当前业务域', exact: true }).click()
   await expect(dialog).not.toBeVisible()
   await expect(packages.locator('.package-row')).toHaveCount(3)
+  await page.getByRole('button',{name:'跨源关联',exact:true}).click()
+  await expect(page.locator('.model-panel .section-heading').getByRole('button', { name: '新增关联', exact: true })).toBeVisible()
   const cards = page.locator('.source-pair-card')
   await expect(cards).toHaveCount(1)
   await expect(cards.filter({ hasText: '可添加库' })).toHaveCount(0)
@@ -112,7 +151,7 @@ test('studio lists bound sources only and adds sources through the plus dialog',
   await right.click()
   await expect(page.locator('.t-popup:visible').getByText('第二库', { exact: true })).toHaveCount(0)
   await page.locator('.t-popup:visible').getByText('可添加库', { exact: true }).click()
-  await picker.getByRole('button', { name: '开始分析', exact: true }).click()
+  await picker.getByRole('button', { name: 'AI构建关联关系', exact: true }).click()
   await expect(cards).toHaveCount(2)
   await expect(cards.filter({ hasText: '可添加库' })).toHaveCount(1)
   await add.click()
@@ -143,6 +182,8 @@ test('studio shows only table relationships and edits persist without changing m
   expect(writes.at(-1).metrics).toEqual(configuration.metrics)
   expect(writes.at(-1).relations[0].metadata).toEqual(configuration.relations[0].metadata)
   await page.reload()
+  await enterStudio(page)
+  await page.getByRole('button',{name:'跨源关联',exact:true}).click()
   await page.getByRole('button',{name:'查看关联关系',exact:true}).click()
   await expect(page.locator('.relation-card')).toContainText('demo.customer')
   await expect(page.locator('.relation-condition')).toContainText('AND (demo.loan.customer_id IS NOT NULL)')
@@ -204,16 +245,22 @@ test('relations can be added, cancelled, disabled and enabled', async ({ page })
 
 test('bound sources can be detached with confirmation',async({page})=>{
   await studio(page,false)
-  await page.locator('.package-row').filter({hasText:'第二库'}).getByRole('button',{name:'解除绑定',exact:true}).click()
+  await page.locator('.package-row').filter({hasText:'第二库'}).getByRole('button').click()
+  await page.locator('.node-actions').getByRole('button',{name:'解除绑定',exact:true}).click()
   const dialog=page.locator('.t-dialog:visible').filter({hasText:'解除数据源绑定'})
   await dialog.getByRole('button',{name:'解除绑定',exact:true}).click()
   await expect(page.locator('.package-row')).toHaveCount(1)
+  await page.getByRole('button',{name:'跨源关联',exact:true}).click()
+  await expect(page.locator('.source-pair-card')).toHaveCount(0)
   await expect(page.locator('.relation-card')).toHaveCount(0)
+  await expect(page.locator('.model-panel')).toContainText('至少两个数据源完成建模')
 })
 
 test('pending unknown relations require editing before activation',async({page})=>{
   const {seedPending}=await studio(page)
   seedPending();await page.reload()
+  await enterStudio(page)
+  await page.getByRole('button',{name:'跨源关联',exact:true}).click()
   await page.getByRole('button',{name:'查看关联关系',exact:true}).click()
   await page.locator('.t-tabs').getByText('待审核 1',{exact:true}).click()
   const card=page.locator('.relation-card')
@@ -229,34 +276,43 @@ test('pending unknown relations require editing before activation',async({page})
   await expect(page.locator('.relation-card')).toHaveCount(2)
 })
 
-test('pair reanalysis stays scoped and updates its open drawer',async({page})=>{
+test('pair reanalysis stays scoped and updates its open workspace',async({page})=>{
   await studio(page,false)
+  await page.getByRole('button',{name:'跨源关联',exact:true}).click()
   let complete=false,body:any
-  const job={id:'pair-analysis',datasource_id:'db',peer_datasource_id:'db2',domain:'fixture',status:'profiling',phase:'comparing_cross_source',progress:65}
+  const job={id:'pair-analysis',datasource_id:'db',peer_datasource_id:'db2',domain:'fixture',status:'profiling',phase:'comparing_cross_source',progress:65,details:{stage_done:3,stage_total:8}}
   await page.route('**/api/v1/ontology/configurations/fixture/cross-source-analysis',async route=>{
     if(route.request().method()==='POST'){body=route.request().postDataJSON();await route.fulfill({json:job})}
     else await route.fulfill({json:{items:[{...job,status:'completed',progress:100}]}})
   })
   await page.route('**/api/v1/ontology/configurations/fixture/cross-source-analysis/pair-analysis',route=>route.fulfill({json:{...job,status:complete?'completed':'profiling',progress:complete?100:65}}))
   await page.getByRole('button',{name:'查看关联关系',exact:true}).click()
-  await page.locator('.t-drawer--open').getByRole('button',{name:'更新关联关系',exact:true}).click()
+  await page.locator('.pair-detail').getByRole('button',{name:'AI构建关联关系',exact:true}).click()
   expect(body).toBeUndefined()
   await page.locator('.t-dialog:visible').getByRole('button',{name:'取消',exact:true}).click()
   expect(body).toBeUndefined()
-  await page.locator('.t-drawer--open').getByRole('button',{name:'更新关联关系',exact:true}).click()
+  await page.locator('.pair-detail').getByRole('button',{name:'AI构建关联关系',exact:true}).click()
   await page.locator('.t-dialog:visible').getByRole('button',{name:'确认分析',exact:true}).click()
   await expect.poll(()=>body).toEqual({left_source_id:'db',right_source_id:'db2',mode:'reanalyze'})
-  await expect(page.locator('.source-pair-card')).toContainText('正在分析')
-  await expect(page.locator('.t-drawer:visible').getByRole('button',{name:'取消任务',exact:true})).toBeEnabled()
+  await expect(page.locator('.pair-heading')).toContainText('正在分析')
+  await expect(page.locator('.pair-job-info')).toContainText('跨源分组关联分析 · 已处理 3 / 8 批')
+  await expect(page.locator('.pair-job-info')).not.toContainText('65%')
+  await expect(page.locator('.pair-job-info .t-progress')).toHaveCount(0)
+  await expect(page.locator('.pair-job-info').getByRole('button',{name:'查看进度'})).toBeEnabled()
+  await expect(page.locator('.pair-detail').getByRole('button',{name:'取消任务',exact:true})).toBeEnabled()
   complete=true
-  await expect(page.locator('.source-pair-card')).not.toContainText('正在分析')
-  await expect(page.locator('.t-drawer:visible .relation-card')).toHaveCount(1)
-  await expect(page.locator('.t-drawer:visible').getByRole('button',{name:'更新关联关系',exact:true})).toBeEnabled()
+  await expect(page.locator('.pair-heading')).not.toContainText('正在分析')
+  await expect(page.locator('.pair-detail .relation-card')).toHaveCount(1)
+  await expect(page.locator('.pair-detail').getByRole('button',{name:'AI构建关联关系',exact:true})).toBeEnabled()
+  await page.getByRole('button',{name:'返回跨源关联'}).click()
+  await expect(page.locator('.source-pair-card')).toContainText('已有关联')
   await page.reload()
+  await enterStudio(page)
+  await page.getByRole('button',{name:'跨源关联',exact:true}).click()
   await expect(page.locator('.source-pair-card')).toContainText('已有关联')
 })
 
-test('drawer reanalysis confirms first and can cancel without removing effective relations',async({page})=>{
+test('pair reanalysis confirms first and can cancel without removing effective relations',async({page})=>{
   await studio(page)
   let status='profiling',starts=0,cancels=0
   const job=()=>({id:'cancel-pair',datasource_id:'db',peer_datasource_id:'db2',domain:'fixture',status,phase:status,progress:65})
@@ -268,22 +324,21 @@ test('drawer reanalysis confirms first and can cancel without removing effective
     if(route.request().method()==='POST'){cancels++;status='cancelled'}
     return route.fulfill({json:job()})
   })
-  const drawer=page.locator('.t-drawer:visible')
-  await drawer.getByRole('button',{name:'更新关联关系',exact:true}).click()
+  const workspace=page.locator('.pair-detail')
+  await workspace.getByRole('button',{name:'AI构建关联关系',exact:true}).click()
   await expect(page.locator('.t-dialog:visible')).toContainText('原有已生效关系保持可用')
   await expect(page.locator('.t-dialog:visible')).toContainText('各自的选表范围')
   expect(starts).toBe(0)
   await page.locator('.t-dialog:visible').getByRole('button',{name:'确认分析',exact:true}).click()
-  await expect(drawer.getByRole('button',{name:'取消任务',exact:true})).toBeEnabled()
-  await drawer.getByRole('button',{name:'取消任务',exact:true}).click()
-  await expect(drawer.getByRole('button',{name:'更新关联关系',exact:true})).toBeEnabled()
+  await expect(workspace.getByRole('button',{name:'取消任务',exact:true})).toBeEnabled()
+  await workspace.getByRole('button',{name:'取消任务',exact:true}).click()
+  await expect(workspace.getByRole('button',{name:'AI构建关联关系',exact:true})).toBeEnabled()
   expect(starts).toBe(1);expect(cancels).toBe(1)
-  await expect(drawer.locator('.relation-card')).toHaveCount(1)
-  await drawer.getByRole('button',{name:'更新关联关系',exact:true}).click()
+  await expect(workspace.locator('.relation-card')).toHaveCount(1)
+  await workspace.getByRole('button',{name:'AI构建关联关系',exact:true}).click()
   await expect(page.locator('.t-dialog:visible')).toBeVisible()
   expect(starts).toBe(1)
 })
-
 
 test('跨源关系结束后仍可查看阶段和失败数量', async ({ page }) => {
   const job = {id:'cross-job', datasource_id:'db',peer_datasource_id:'db2',status:'failed',phase:'failed',progress:65}
@@ -295,5 +350,11 @@ test('跨源关系结束后仍可查看阶段和失败数量', async ({ page }) 
   }}))
   await studio(page,false,[job])
   await page.getByRole('button',{name:'查看进度',exact:true}).click()
+  const drawer = page.locator('.progress-drawer')
+  await expect(drawer.getByRole('status')).toHaveText('失败')
+  await expect(drawer).not.toContainText(/\d+%/)
+  await expect(drawer.locator('.t-progress, .analysis-activity')).toHaveCount(0)
   await expect(page.getByRole('region',{name:'跨源分组关联分析',exact:true})).toContainText('失败 1')
+  await expect(page.getByRole('region',{name:'整理召回组',exact:true})).toContainText('已完成')
+  await expect(page.getByRole('region',{name:'发布关系',exact:true})).toContainText('未执行')
 })

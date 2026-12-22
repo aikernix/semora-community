@@ -84,6 +84,8 @@ def required_roles(method: str, path: str) -> frozenset[str]:
         if method in {"POST", "PUT", "PATCH", "DELETE"}:
             return frozenset({"data_steward", "admin"})
         return frozenset({"analyst", "data_steward", "admin"})
+    if path == "/api/v1/knowledge/research" and method == "POST":
+        return frozenset({"business_user", "analyst", "data_steward", "admin"})
     if path.startswith("/api/v1/knowledge"):
         if method in {"POST", "PUT", "PATCH", "DELETE"}:
             return frozenset({"data_steward", "admin"})

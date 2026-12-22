@@ -4,6 +4,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 import sqlglot
 from sqlglot import exp
+from .relationship_normalization import canonical_candidates, condition_terms, join_signature
 
 KNOWN_CARDINALITIES={'1:1','1:N','N:1','N:N'}
 
@@ -14,6 +15,33 @@ def cross_relation(relation,objects):
     a,b=objects.get(relation.get('from'),{}),objects.get(relation.get('to'),{})
     return bool(a.get('dataSourceId') and b.get('dataSourceId') and a['dataSourceId']!=b['dataSourceId'])
 
+
+def relation_key(relation):
+    terms = condition_terms(relation.get('condition') or '')
+    if not terms:
+        return ('name', relation['name'])
+    return (tuple(sorted((relation['from'], relation['to']))), terms)
+
+
+def canonical_relations(configuration, records=()):
+    """Retain manual domain definitions when analysis rediscovers the same join."""
+    objects = objects_by_name(configuration)
+    disabled = {relation_key(relation) for record in records if record.get('status') == 'disabled'
+                and (relation := relation_for_record(record, configuration))}
+    selected = {}
+    for index, relation in enumerate(configuration.get('relations', [])):
+        if not cross_relation(relation, objects):
+            selected[index] = relation
+            continue
+        key = relation_key(relation)
+        if key in disabled:
+            continue
+        metadata = relation.get('metadata', {})
+        if key not in selected or not metadata.get('candidateId') or metadata.get('origin') == 'manual':
+            selected[key] = relation
+    return list(selected.values())
+
+
 def records_for_domain(configuration,domain,service):
     ids={r['dataSourceId'] for r in configuration.get('sourcePackageRefs',[])}
     ids.update(o.get('dataSourceId') for o in configuration.get('objects',[]))
@@ -22,7 +50,7 @@ def records_for_domain(configuration,domain,service):
         for record in service.repository.list_candidates(sid,'cross_source',domain):
             if record['source_datasource_id'] in ids and record['target_datasource_id'] in ids:
                 records[record['id']]=record
-    return records
+    return {record['id']: record for record in canonical_candidates(records.values())}
 
 def relation_for_record(record,configuration):
     from .datasource_modeling import package_relations
@@ -42,18 +70,20 @@ def relation_for_record(record,configuration):
     return values[0] if values else None
 
 def review_rows(configuration,domain,service):
-    objects=objects_by_name(configuration);rows=[];seen=set()
-    for relation in configuration.get('relations',[]):
+    objects=objects_by_name(configuration);rows=[];seen=set();active=set()
+    records = records_for_domain(configuration, domain, service)
+    for relation in canonical_relations(configuration, records.values()):
         if not cross_relation(relation,objects):continue
         identifier=relation.get('metadata',{}).get('candidateId') or relation['name']
         seen.add(identifier)
+        active.add(relation_key(relation))
         rows.append({'id':identifier,'status':'accepted','relation':relation,'decision_reason':''})
-    for identifier,record in records_for_domain(configuration,domain,service).items():
+    for identifier,record in records.items():
         if identifier in seen:continue
         status=record.get('status')
         if status not in {'pending','unresolved','disabled'}:continue
         relation=relation_for_record(record,configuration)
-        if relation:
+        if relation and relation_key(relation) not in active:
             reason=next((e.get('reason','') for e in reversed(record.get('evidence',[])) if e.get('reason')),'')
             rows.append({'id':identifier,'status':'pending' if status in {'pending','unresolved'} else 'disabled',
                          'relation':relation,'decision_reason':reason})
@@ -126,12 +156,21 @@ async def save_domain_relation(domain,identifier,relation,configuration,service,
     from .datasource_table_storage import tables_digest
     from .relation_output import published_relationship
     record=manual_record(relation,configuration,domain,service,identifier)
+    saved_records = records_for_domain(configuration, domain, service)
+    existing = [r for r in canonical_relations(configuration, saved_records.values())
+                if r.get('metadata', {}).get('candidateId') != identifier and r['name'] != identifier]
+    key = relation_key(relation)
+    signature = join_signature(record)
+    if (any(relation_key(r) == key for r in existing)
+            or any(other['id'] != record['id'] and other['status'] == 'disabled'
+                   and join_signature(other) == signature
+                   for other in saved_records.values())):
+        raise HTTPException(409, '相同条件的关联关系已存在，请编辑或启用已有关系')
     relation=deepcopy(relation)
     relation['metadata']={**relation.get('metadata',{}),'candidateId':record['id'],'origin':'manual',
                           'relationshipRecord':published_relationship(record)}
     relation['metadata'].pop('sourcePackageId',None)
-    configuration['relations']=[r for r in configuration.get('relations',[]) if r.get('metadata',{}).get('candidateId')!=identifier
-                                and r['name']!=identifier]+[relation]
+    configuration['relations'] = existing + [relation]
     saved=await ontology.save_configuration(domain,configuration)
     hashes=[tables_digest(service.datasources.repository.get(record[side+'_datasource_id']).scan_result['tables']) for side in ('source','target')]
     service.repository.replace_candidates([record],*hashes)

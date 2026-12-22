@@ -6,6 +6,36 @@ from sqlglot.optimizer.scope import traverse_scope, Scope
 from .sql_errors import SQLIssue
 
 
+def _distinct_output_key(scope: Scope) -> set[str] | None:
+    """Plain SELECT DISTINCT guarantees uniqueness of the entire projected tuple."""
+    select = scope.expression
+    distinct = select.args.get('distinct')
+    if not distinct or distinct.args.get('on') is not None:
+        return None
+    columns = select.expressions
+    if not columns or any(column.is_star for column in columns):
+        return None
+    # Derived tables and CTEs can rename their outputs outside the SELECT.
+    names = scope.outer_columns or [column.output_name for column in columns]
+    key = {name.casefold() for name in names if name}
+    if len(names) != len(columns) or len(key) != len(columns):
+        return None
+    return key
+
+
+def _join_equalities(condition):
+    """Only equality terms required by the join prove key matches."""
+    if condition is None or condition.find(exp.Or):
+        return
+    pending = [condition]
+    while pending:
+        term = pending.pop().unnest()
+        if isinstance(term, exp.And):
+            pending.extend((term.this, term.expression))
+        elif isinstance(term, exp.EQ):
+            yield term
+
+
 def validate_join_grain(tree, objects, result_keys=None):
     known = {}
     for obj in objects:
@@ -39,12 +69,10 @@ def validate_join_grain(tree, objects, result_keys=None):
             alias = join.this.alias_or_name.casefold()
             on = join.args.get('on')
             pairs = []
-            # OR predicates do not establish an equality key contract.
-            if on is not None and not on.find(exp.Or):
-                for eq in on.find_all(exp.EQ):
-                    a, b = eq.this, eq.expression
-                    if isinstance(a, exp.Column) and isinstance(b, exp.Column) and a.table and b.table:
-                        pairs.append((a.table.casefold(), a.name.casefold(), b.table.casefold(), b.name.casefold()))
+            for eq in _join_equalities(on):
+                a, b = eq.this, eq.expression
+                if isinstance(a, exp.Column) and isinstance(b, exp.Column) and a.table and b.table:
+                    pairs.append((a.table.casefold(), a.name.casefold(), b.table.casefold(), b.name.casefold()))
             linked = set()
             for left in prior:
                 left_fields, right_fields = set(), set()
@@ -107,5 +135,12 @@ def validate_join_grain(tree, objects, result_keys=None):
             output_keys[id(scope)] = [{renamed[c] for c in key} for key in keys[alias] if key <= renamed.keys()]
         else:
             output_keys[id(scope)] = []
+
+        distinct_key = _distinct_output_key(scope)
+        if distinct_key:
+            # Keep stronger keys (e.g. a projected primary key) when their
+            # names remain valid. Outer aliases replace the inner names.
+            if scope.outer_columns or not output_keys[id(scope)]:
+                output_keys[id(scope)] = [distinct_key]
 
     return output_keys.get(id(scope), []) if "scope" in locals() else []

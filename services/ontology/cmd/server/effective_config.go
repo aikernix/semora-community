@@ -177,3 +177,9 @@ func (s *Store) bindEffectiveKnowledgeBases(ctx context.Context, domain string, 
 	}
 	return tx.Commit()
 }
+
+func (s *Store) renameDomain(ctx context.Context, domain, name string) error {
+	return s.db.QueryRowContext(ctx, `UPDATE ontology_core.drafts
+		SET name=$2, payload=jsonb_set(payload,'{name}',to_jsonb($2::text)), updated_at=now()
+		WHERE domain=$1 AND deleted_at IS NULL RETURNING domain`, domain, name).Scan(&domain)
+}

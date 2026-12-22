@@ -3,13 +3,13 @@ from __future__ import annotations
 
 import json
 
-VERSION = "query-relationship-research-v24-coverage80-cardinality"
+VERSION = "query-relationship-research-v25-catalog-evidence"
 
 
 def factual_evidence(evidence):
     """Internal decisions and previous model opinions are not source evidence."""
     excluded = {"profile_timeout", "structural_acceptance", "review_policy", "source_code", "confirmation", "model_review_deferred", "research_complete",
-                "model_semantic_review", "independent_review", "join_contract",
+                "model_semantic_review", "independent_review", "join_contract", "mapping_check",
                 "automatic_exclusion", "research_gap", "tool_unavailable", "profile_unavailable", "competition", "model_table_proposal", "model_discovery", "target_domain_audit_complete"}
     return [entry for entry in evidence if entry.get("kind") not in excluded]
 

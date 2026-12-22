@@ -36,11 +36,13 @@ test('business milestones update in place while distinct source steps remain in 
   expect(details.filter(r => r.title === '完成数据查询')).toHaveLength(2)
 })
 
-test('separate correction attempts remain visible even when their explanations match', () => {
+test('SQL reviews and repair attempts stay out of user-facing milestones and history', () => {
   const rows = [event('sql.repaired', { step: 'a', attempt: 1, summary: 'Correct reference' }),
-    event('sql.repaired', { step: 'a', attempt: 2, summary: 'Correct reference' })]
-  expect(analysisOutcomes(rows)).toHaveLength(2)
-  expect(businessOutcomes(rows)).toHaveLength(1)
+    event('sql.repaired', { step: 'a', attempt: 2, summary: 'Correct reference' }),
+    event('sql.semantic.corrected', { summary: 'Changed comparison' }),
+    event('query.repair.completed', { summary: 'Changed plan' })]
+  expect(analysisOutcomes(rows)).toEqual([])
+  expect(businessOutcomes(rows)).toEqual([])
 })
 
 test('result explanation is not repeated when it only restates the scope and row count', () => {
