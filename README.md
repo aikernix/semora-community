@@ -4,7 +4,7 @@
 
 **一句话，跨表、跨库查数据。** Semora 先对齐业务口径，再执行只读查询。业务人员用日常语言提问，就能拿到结果和统计说明。数据团队可以追溯到指标定义、引用资料和实际执行的 SQL。
 
-**问数准确率 93.7%+** <sub>（项目方提供）</sub>
+**问数准确率 93.7%+** <sub>该指标仅供参考，实际表现受模型能力、数据质量和业务口径完整度等因素影响。</sub>
 
 [快速启动](#快速启动) · [核心能力](#核心能力) · [查询流程](#查询流程) · [系统架构](docs/GUIDE.md#系统架构) · [联系作者](docs/GUIDE.md#联系作者)
 
@@ -26,9 +26,7 @@ Semora 将数据库里的表结构、Excel 里的业务编码和知识库里的�
 
 ## 快速启动
 
-### 同时启动 Semora 和知识中心
-
-准备好 Git、Docker、Docker Compose v2 和 Python 3。以下命令用于全新安装。初始化脚本会生成 `.env` 并自动配置知识服务地址和连接密钥，无需提前复制配置文件。
+Semora 默认包含知识中心。全新安装需要 Git、Docker、Docker Compose v2 和 Python 3。安装脚本会自动生成 `.env` 并完成知识中心配置，无需提前复制配置文件。
 
 ```sh
 git clone https://github.com/aikernix/semora-community.git
@@ -37,27 +35,13 @@ python3 deploy/knowledge/bootstrap.py
 docker compose up -d --build
 ```
 
-<details>
-<summary>只启动 Semora，不使用知识中心</summary>
-
-如果只需要连接数据库、导入码表和问数，首次安装时可单独执行以下命令。两种方式任选其一。
-
-```sh
-git clone https://github.com/aikernix/semora-community.git
-cd semora-community
-cp .env.example .env
-docker compose -f docker-compose.yml -f deploy/compose.mvp.yml up -d --build web
-```
-
-</details>
-
 默认配置未启用登录认证，仅适合在隔离环境中体验。
 
 ### 开始问数
 
 1. 打开 [Semora 工作台](http://127.0.0.1:5173)，在「模型与设置」填写兼容 OpenAI 接口的服务地址、模型名称和 API Key。
 2. 在「数据源」连接数据库，扫描表结构，进入「关联关系」点击「AI构建关联关系」。已有 Excel 码表可在「数据字典」导入。
-3. 如需使用业务文档，在「知识中心」点击「新建知识库」并上传文档。知识中心复用 Semora 的模型配置。
+3. 在「知识中心」新建知识库，上传指标定义、统计规则等业务文档。知识中心直接使用已配置的模型。
 4. 在「业务域」绑定数据源和所需的知识库。需要跨库查询时，在「跨源关联」中选择两个数据源，启动 AI 关联分析。
 5. 在「查询工作台」选择业务域，用自然语言提问。打开「执行记录」可查看口径、资料和 SQL。
 

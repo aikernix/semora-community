@@ -4,7 +4,7 @@ Semora 的业务功能由本项目维护。以下列出主要运行依赖与可�
 
 | 项目 | 用途 | 许可证 |
 |---|---|---|
-| Tencent WeKnora | 可选外部知识服务 API 集成，不随运行包分发 | MIT |
+| Tencent WeKnora | 知识中心服务和文档解析 | [MIT 及第三方组件许可](apps/web/public/WeKnora-LICENSE.txt) |
 | TDesign Vue Next | Web UI 组件 | MIT |
 | SQLGlot | SQL AST 解析与方言转换 | MIT |
 | DuckDB 1.5.6 | 进程内、临时只读查询的跨源结果关联与汇总；不增加常驻服务 | MIT |

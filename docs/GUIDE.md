@@ -6,18 +6,16 @@
 
 ### 1. 启动服务
 
-需要 Docker Engine 或 Docker Desktop，以及 Docker Compose v2。以下步骤适用于本地体验，默认关闭认证。请在隔离网络中运行，部署到共享环境前请配置认证、访问范围并更换示例凭据。
-
-如需使用知识中心，请按[联合安装说明](../deploy/knowledge/README.md#全新安装时一并启动知识服务)启动服务，跳过下方基础安装命令。知识服务连接由安装脚本自动配置。
-
-仅体验数据源、数据字典和问数时，可选择基础安装。
+Semora 默认包含知识中心。全新安装需要 Git、Docker、Docker Compose v2 和 Python 3。请在隔离环境中体验，默认未启用登录认证。
 
 ```sh
 git clone https://github.com/aikernix/semora-community.git
 cd semora-community
-cp .env.example .env
-docker compose -f docker-compose.yml -f deploy/compose.mvp.yml up -d --build web
+python3 deploy/knowledge/bootstrap.py
+docker compose up -d --build
 ```
+
+安装脚本会生成 `.env`，自动配置知识中心。请妥善保管该文件。更多细节见[部署说明](../deploy/knowledge/README.md)。
 
 打开 [Web 工作台](http://127.0.0.1:5173)，在「模型与设置」配置兼容 OpenAI 接口的模型。Compose 会自动执行数据库迁移。[API 文档](http://127.0.0.1:8000/docs) · [健康检查](http://127.0.0.1:8000/healthz)
 
@@ -26,7 +24,7 @@ docker compose -f docker-compose.yml -f deploy/compose.mvp.yml up -d --build web
 以下命令把合成订单写入本地 PostgreSQL 的独立 Schema。
 
 ```sh
-docker compose -f docker-compose.yml -f deploy/compose.mvp.yml exec -T postgres \
+docker compose exec -T postgres \
   psql -v ON_ERROR_STOP=1 -U semora -d semora_business < examples/sales_demo.sql
 ```
 
@@ -55,7 +53,7 @@ docker compose -f docker-compose.yml -f deploy/compose.mvp.yml exec -T postgres 
 ### 4. 补充业务资料（可选）
 
 - **字段编码**　进入「数据源 → 数据字典」，导入现有 Excel 码表。AI 会从各个工作表识别类似 `completed=已完成`、`cancelled=已取消` 的映射。可在导入报告中查看异常位置。
-- **指标与口径**　启用知识服务后，在「知识中心」上传业务文档、查看知识图谱并测试检索，再进入「业务域」绑定知识库。
+- **指标与口径**　在「知识中心」新建知识库，上传业务文档、查看知识图谱并测试检索，再进入「业务域」绑定知识库。
 
 使用外部模型时，问数和导入可能将问题、字段说明、样本值和文档片段发给模型服务。请确认数据使用范围并按需脱敏。
 
@@ -87,7 +85,7 @@ Semora 以**业务域**组织查询上下文。业务本体描述数据之间的
 | 查询执行层 | SQLGlot 校验 SQL 并转换方言。Python 执行器通过原生协议或 Java JDBC Worker 访问业务库，DuckDB 在单次查询内处理跨源结果。 |
 | 基础设施层 | PostgreSQL 保存平台元数据、查询历史和流程检查点，关联分析的恢复文件使用独立卷。模型服务通过兼容 OpenAI 的接口接入。 |
 
-**知识中心**集成在 Semora 工作台中。配套的 `semora-knowledge` 服务基于 [WeKnora](https://github.com/Tencent/WeKnora) 构建，复用系统模型，配合文档解析器和 Redis 处理知识任务。配套部署时，平台与知识服务共用一个 PostgreSQL 实例，分别使用独立数据库。
+**知识中心**内置于 Semora 工作台，直接使用系统配置的模型。上传文档后，系统自动整理知识页面，查询时按业务域检索相关资料。
 
 </details>
 
