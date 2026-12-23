@@ -1,12 +1,6 @@
 # 知识中心部署说明
 
-Semora 的工作台、数据源和数据字典可以独立使用。需要管理知识文档时，选择以下一种方式。
-
-## 连接已有 WeKnora
-
-保留现有 Compose 与 PostgreSQL。在「知识中心 → 连接配置」中填写 Semora API 可以访问的 WeKnora 服务地址和 API Key，测试并保存。也可以在首次部署时设置 `SEMORA_WEKNORA_BASE_URL` 和 `SEMORA_WEKNORA_API_KEY`。手动保存的配置优先于环境变量。更换实例后请重新核对业务域绑定。
-
-外部服务沿用自身的解析、模型和索引配置。Semora 不会将系统模型密钥同步给外部实例。文档管理和 Wiki 接口以 WeKnora v0.9.1 为适配基准。
+知识中心内置于 Semora 工作台。联合安装会自动配置知识服务地址和连接密钥。只需在 Semora 中配置一次模型，即可创建知识库和上传文档。
 
 ## 全新安装时一并启动知识服务
 
@@ -19,6 +13,12 @@ docker compose up -d --build
 
 初始化程序会检查已有配置和项目卷，生成本地密钥，启动带有 pg_search 和 vector 扩展的 PostgreSQL、Redis、文档解析器及知识服务，为 Semora 签发连接密钥。平台和知识服务在同一个 PostgreSQL 实例中使用不同数据库。请妥善保管生成的 `.env`，备份时一并保留数据库、文档卷和密钥。
 
-在「模型与设置」中保存模型。创建文档知识库或上传文档时，内置服务会使用该模型生成 Wiki，不需要额外设置向量模型。模型地址必须能从容器访问。使用受信任的内网模型时，可在 `.env` 中通过 `SEMORA_KNOWLEDGE_MODEL_HOST_ALLOWLIST` 指定模型主机，再执行 `docker compose up -d semora-knowledge`。
+## 使用知识中心
+
+1. 打开 [Semora 工作台](http://127.0.0.1:5173)，在「模型与设置」中配置模型并保存。模型地址必须能从容器访问。
+2. 在「知识中心」点击「新建知识库」，上传业务文档。系统使用已配置的模型自动整理知识页面，无需额外配置向量模型。
+3. 在「业务域」中绑定知识库。问数时选择该业务域，Semora 会按需检索相关资料。
+
+使用受信任的内网模型时，可在 `.env` 中通过 `SEMORA_KNOWLEDGE_MODEL_HOST_ALLOWLIST` 指定模型主机，再执行 `docker compose up -d semora-knowledge`。
 
 内置服务使用 [WeKnora](https://github.com/Tencent/WeKnora) 容器，相关组件按[上游许可](../../apps/web/public/WeKnora-LICENSE.txt)分发。
