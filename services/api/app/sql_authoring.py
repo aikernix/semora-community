@@ -341,6 +341,8 @@ async def structured(workflow, run, prompt, payload, schema):
         prompt += _TEMPORARY_JOIN_RULES
     initial = revision(run)
     is_program = issubclass(schema, SQLProgram)
+    multi_source = len(payload.get("data_sources", [])) > 1
+    specialist = False
     value = None
     contract_error = ""
     format_corrections = 0
@@ -348,12 +350,17 @@ async def structured(workflow, run, prompt, payload, schema):
     from .query_scope import restricted
     for attempt in range(MAX_SQL_REPAIRS + 2):
         previous_value = value
-        if attempt:
-            reserve_sql_repair(run, contract_error)
+        repair_number = reserve_sql_repair(run, contract_error) if attempt else 0
         try:
             model_input = _author_input(payload, attempt) if is_program else payload
+            request_prompt = prompt
+            if specialist:
+                from .cross_source_repair import correction_prompt
+
+                request_prompt = correction_prompt(run, prompt, repair_number, full_program=is_program)
+                specialist = False
             raw = await workflow.model.complete_json(
-                prompt,
+                request_prompt,
                 json.dumps(
                     {
                         **sql_model_payload(model_input, reference_materials=material(run)),
@@ -378,6 +385,10 @@ async def structured(workflow, run, prompt, payload, schema):
             if is_program and "raw_dictionary" in payload and isinstance(raw, dict) and raw.get("need_info"):
                 raise NeedsClarification(str(raw["need_info"]))
             value = raw
+            if multi_source and is_program and isinstance(raw, dict):
+                from .cross_source_validator import validate_cross_source
+
+                validate_cross_source(raw, payload)
             parsed = schema.model_validate(raw)
             candidate = parsed if is_program else None
             if schema is StepRepair:
@@ -401,6 +412,11 @@ async def structured(workflow, run, prompt, payload, schema):
                     raise ValueError("source步骤必须使用资料中给定的完整data_source_id")
                 from .sql_dialect import readonly_tree, validate_grouping
 
+                if multi_source and not is_program:
+                    # Review edits and in-flight step repairs cannot replan executed steps.
+                    from .cross_source_validator import validate_cross_source
+
+                    validate_cross_source(candidate, payload)
                 previous = []
                 objects = [o["object"] for o in payload.get("materials", {}).get("objects", [])]
                 for step in candidate.steps:
@@ -458,6 +474,7 @@ async def structured(workflow, run, prompt, payload, schema):
             if isinstance(exc, SQLIssue):
                 if exc.kind != "sql":
                     raise
+                specialist = multi_source and exc.stage == "cross_source"
                 diagnostic = {"attempt": attempt + 1, "error_stage": exc.stage,
                               "error_type": exc.kind, "reason": str(exc)[:1600]}
                 run.agent_memory.setdefault("sql_validation_rejections", []).append(diagnostic)
